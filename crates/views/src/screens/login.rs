@@ -13,7 +13,8 @@ use music::{AccountChoices, SignIn, SignInPrompt};
 use state::{ProviderInfo, Session, SessionState, Sonora, Usage};
 use ui::ActiveTheme as _;
 use ui::{
-    Button, Checkbox, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text, mix,
+    Button, Checkbox, Hint, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text,
+    mix,
 };
 
 /// How wide the sign-in card stands.
@@ -202,7 +203,7 @@ impl LoginView {
         else {
             return;
         };
-        let methods: Vec<SignIn> = info.options.into_iter().filter(offered).collect();
+        let methods = offered_methods(info.options);
         let buttons: usize = methods
             .iter()
             .map(|method| method_count(method, info.web_sign_in))
@@ -313,8 +314,9 @@ impl LoginView {
     }
 
     /// The providers as plain ghost buttons the width of the card: the mark, muted until the
-    /// pointer brings out its brand, the name, and what a click does. The list scrolls inside
-    /// the card when the window is too short for it and fades at whichever end has more.
+    /// pointer brings out its brand, the name with a hint when it says little alone, and what a
+    /// click does. The list scrolls inside the card when the window is too short for it and fades
+    /// at whichever end has more.
     fn rows(
         &self,
         providers: &[ProviderInfo],
@@ -337,13 +339,16 @@ impl LoginView {
                 .group_hover(group.clone(), move |style| style.text_color(brand));
             let detail = match busy {
                 true => t!("common-cancel"),
-                false => t!("settings-provider-sign-in"),
+                false => sign_in_offer(&info.options),
             };
+            let hint = crate::shared::provider_hint(slug)
+                .map(|words| Hint::new(SharedString::from(format!("login-hint-{slug}")), words));
             Button::new(SharedString::from(format!("login-{slug}")))
                 .ghost()
                 .group(group)
                 .leading(mark)
                 .label(info.name)
+                .when_some(hint, |this, hint| this.beside(hint))
                 .detail(detail)
                 .trailing("icons/chevron-right.svg")
                 .h(theme.metrics.list_row)
@@ -386,7 +391,7 @@ impl LoginView {
             .into_any_element()
     }
 
-    /// A rule with "or" in its middle, between the providers and guest mode.
+    /// A rule with "or" in its middle, between the providers and the offline button.
     fn divider(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         div()
@@ -404,15 +409,21 @@ impl LoginView {
             .child(div().flex_1().child(Separator::horizontal()))
     }
 
-    fn guest_mode(&self, slug: &'static str, pending: bool, cx: &mut Context<Self>) -> Button {
-        Button::new("guest-mode")
-            .label(t!("login-guest-use"))
-            .icon("icons/hat-glasses.svg")
+    /// Plays only the music folders, without any streaming account. With no folder chosen yet
+    /// it asks for one first, and a cancelled picker leaves the screen as it was.
+    fn offline(&self, pending: bool, cx: &mut Context<Self>) -> Button {
+        Button::new("login-offline")
+            .label(t!("login-offline-use"))
+            .icon(crate::shared::blend::LOCAL_MARK)
             .outline()
             .w_full()
             .disabled(pending)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.start(slug, SignIn::Anonymous, cx);
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.acted(cx);
+                match this.session.read(cx).local_paths().is_empty() {
+                    true => crate::shared::local::choose_offline_folder(|_| {}, cx),
+                    false => this.session.update(cx, |session, cx| session.use_local(cx)),
+                }
             }))
     }
 
@@ -443,11 +454,8 @@ impl LoginView {
             .providers()
             .find(|info| info.slug == slug);
         let web_sign_in = info.as_ref().is_some_and(|info| info.web_sign_in);
-        let buttons = info
-            .map(|info| info.options)
-            .unwrap_or_default()
+        let buttons = offered_methods(info.map(|info| info.options).unwrap_or_default())
             .into_iter()
-            .filter(offered)
             .flat_map(|method| {
                 self.method_buttons(slug, provider, method, web_sign_in, pending, cx)
             })
@@ -494,6 +502,21 @@ impl LoginView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut buttons = Vec::new();
+        if matches!(method, SignIn::Anonymous) {
+            buttons.push(
+                Button::new(SharedString::from(format!("sign-in-{slug}-guest")))
+                    .label(t!("login-guest-use"))
+                    .icon("icons/hat-glasses.svg")
+                    .outline()
+                    .disabled(pending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choice_running = true;
+                        this.start(slug, SignIn::Anonymous, cx);
+                    }))
+                    .into_any_element(),
+            );
+            return buttons;
+        }
         let manual = matches!(method, SignIn::Secret);
         if !manual || web_sign_in {
             let id = match &method {
@@ -582,16 +605,16 @@ impl Render for LoginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.session.read(cx).state().clone();
         let pending = self.session.read(cx).is_pending();
-        let providers: Vec<ProviderInfo> = self.session.read(cx).providers().collect();
-        let guest = providers
-            .iter()
-            .filter(|info| {
-                info.options
-                    .iter()
-                    .any(|option| matches!(option, SignIn::Anonymous))
-            })
-            .map(|info| info.slug)
-            .next();
+        // the sign-in screen offers each provider once, through the account that is signing in or
+        // failed to, else the first one listed
+        let mut providers: Vec<ProviderInfo> = Vec::new();
+        for info in self.session.read(cx).providers() {
+            match providers.iter().position(|shown| shown.kind == info.kind) {
+                Some(at) if info.pending || info.error.is_some() => providers[at] = info,
+                Some(_) => {}
+                None => providers.push(info),
+            }
+        }
         let manual_secret = self.manual_secret.filter(|_| {
             matches!(
                 &state,
@@ -600,7 +623,7 @@ impl Render for LoginView {
         });
         let waiting = match &state {
             SessionState::Authorizing(prompt) => {
-                manual_secret.is_none() && !matches!(prompt, Some(SignInPrompt::Accounts(_)))
+                manual_secret.is_none() && !matches!(prompt, Some(SignInPrompt::Accounts(..)))
             }
             _ => false,
         };
@@ -617,6 +640,7 @@ impl Render for LoginView {
                 t!("login-welcome-detail")
             }
             SessionState::Restoring => t!("login-restoring"),
+
             SessionState::Authorizing(_) => t!("login-authorizing"),
             SessionState::SignedIn(profile) => t!("login-signed-in", name = &profile.display_name),
         };
@@ -697,10 +721,8 @@ impl Render for LoginView {
                     .when_some(url, |this, url| this.child(self.url_prompt(url))),
             )
             .child(self.rows(&providers, pending, waiting, cx))
-            .when_some(guest, |this, slug| {
-                this.child(div().flex_none().child(self.divider(cx)))
-                    .child(div().flex_none().child(self.guest_mode(slug, pending, cx)))
-            });
+            .child(div().flex_none().child(self.divider(cx)))
+            .child(div().flex_none().child(self.offline(pending, cx)));
 
         let backdrop = Lattice::new(POOLS.map(|(h, s, l, a)| hsla(h, s, l, a)))
             .stage(Hsla {
@@ -754,13 +776,15 @@ impl Render for LoginView {
     }
 }
 
-/// Which sign-in methods a provider offers on this screen. Guest mode has a button of its own,
-/// and a local path is not a way to sign in.
-fn offered(method: &SignIn) -> bool {
-    matches!(
-        method,
-        SignIn::Default | SignIn::Secret | SignIn::Credentials { .. }
-    )
+/// The sign-in methods a provider offers on this screen, with guest mode last so it stands
+/// under the ways to sign in to an account. A local path is not a way to sign in.
+fn offered_methods(options: Vec<SignIn>) -> Vec<SignIn> {
+    let mut methods: Vec<SignIn> = options
+        .into_iter()
+        .filter(|method| !matches!(method, SignIn::Path(_)))
+        .collect();
+    methods.sort_by_key(|method| matches!(method, SignIn::Anonymous));
+    methods
 }
 
 /// How many buttons one sign-in method draws: the method itself, and the manual paste beside
@@ -768,4 +792,13 @@ fn offered(method: &SignIn) -> bool {
 fn method_count(method: &SignIn, web_sign_in: bool) -> usize {
     let manual = matches!(method, SignIn::Secret);
     usize::from(!manual || web_sign_in) + usize::from(manual)
+}
+
+/// The word on a provider's row that has no account: one that offers guest mode says so too, so
+/// the way in without an account shows before the row is opened.
+pub(crate) fn sign_in_offer(options: &[SignIn]) -> SharedString {
+    match options.contains(&SignIn::Anonymous) {
+        true => t!("settings-provider-guest-sign-in"),
+        false => t!("settings-provider-sign-in"),
+    }
 }

@@ -1,11 +1,14 @@
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, FocusHandle, Global, Render, SharedString, Window, div};
 use i18n::t;
-use state::{Io, Outcome, Sonora, Toasts, equalizer_profile_label};
+use music::TrackId;
+use music::features::FileDeletion;
+use state::{Io, Outcome, Shelf, Sonora, Toasts, equalizer_profile_label};
 use ui::{Button, Dismiss, FORM_CONTEXT, Modal, Submit};
 
-/// An action that cannot be taken back, which is why it asks first. A removal that its toast
-/// can undo runs straight away and never comes through here.
+/// An action that asks first, either because it cannot be taken back or because it leaves the
+/// app for the browser. A removal that its toast can undo runs straight away and never comes
+/// through here.
 #[derive(Clone)]
 pub(crate) enum Kind {
     DeleteTrackFiles(usize),
@@ -15,6 +18,8 @@ pub(crate) enum Kind {
     Downloads,
     /// An equalizer profile, by its stored name.
     EqualizerProfile(SharedString),
+    /// A web page that opens in the browser, by its address.
+    Website(SharedString),
 }
 
 impl Kind {
@@ -25,6 +30,7 @@ impl Kind {
             Self::Soloist => t!("confirm-remove-soloist-title"),
             Self::Downloads => t!("confirm-remove-downloads-title"),
             Self::EqualizerProfile(_) => t!("equalizer-delete"),
+            Self::Website(_) => t!("confirm-open-website-title"),
         }
     }
 
@@ -38,7 +44,13 @@ impl Kind {
                 let name = equalizer_profile_label(name);
                 t!("confirm-delete-named", name = &name)
             }
+            Self::Website(ref url) => t!("confirm-open-website", url = url.as_ref()),
         }
+    }
+
+    /// Whether the action destroys something, which paints its button red.
+    fn destructive(&self) -> bool {
+        !matches!(self, Self::Website(_))
     }
 
     fn action(&self) -> gpui::SharedString {
@@ -47,6 +59,7 @@ impl Kind {
             Self::Soloist => t!("settings-soloist-remove"),
             Self::Downloads => t!("settings-downloads-remove"),
             Self::DeleteTrackFiles(_) | Self::EqualizerProfile(_) => t!("common-delete"),
+            Self::Website(_) => t!("confirm-continue"),
         }
     }
 }
@@ -97,7 +110,14 @@ impl Confirm {
         });
     }
 
-    pub fn delete_track_files(ids: Vec<String>, cx: &mut App) {
+    /// Asks before opening `url` in the browser, so a click never leaves the app unannounced.
+    pub fn website(url: impl Into<SharedString>, cx: &mut App) {
+        let url = url.into();
+        let open = url.clone();
+        Self::ask(Kind::Website(url), move |cx| cx.open_url(&open), cx);
+    }
+
+    pub fn delete_track_files(ids: Vec<TrackId>, cx: &mut App) {
         if ids.is_empty() {
             return;
         }
@@ -105,7 +125,12 @@ impl Confirm {
             Kind::DeleteTrackFiles(ids.len()),
             move |cx| {
                 let sonora = Sonora::global(cx);
-                let Some(provider) = sonora.session.read(cx).local_client() else {
+                let Some(files) = sonora
+                    .session
+                    .read(cx)
+                    .features_of(Shelf::Local)
+                    .get::<dyn FileDeletion>()
+                else {
                     return;
                 };
                 let library = sonora.library.clone();
@@ -117,7 +142,7 @@ impl Confirm {
                             let mut failed = 0;
                             let mut deleted = Vec::new();
                             for id in ids {
-                                match provider.delete_track_file(&id).await {
+                                match files.delete_track_file(&id.to_string()).await {
                                     Ok(()) => deleted.push(id),
                                     Err(error) => {
                                         failed += 1;
@@ -185,13 +210,14 @@ impl Render for Confirm {
         };
         if self.grab {
             self.restore = window.focused(cx);
-            window.focus(&self.focus, cx);
+            ui::focus_after_frame(&self.focus, window, cx);
             self.grab = false;
         }
 
         let title = pending.kind.title();
         let detail = pending.kind.detail();
         let action = pending.kind.action();
+        let destructive = pending.kind.destructive();
 
         div()
             .absolute()
@@ -217,7 +243,10 @@ impl Render for Confirm {
                     )
                     .action(
                         Button::new("apply-confirm")
-                            .destructive()
+                            .map(|button| match destructive {
+                                true => button.destructive(),
+                                false => button.primary(),
+                            })
                             .label(action)
                             .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                     )

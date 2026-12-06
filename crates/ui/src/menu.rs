@@ -6,8 +6,9 @@ use gpui::prelude::*;
 use gpui::{
     AbsoluteLength, Anchor, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, DefiniteLength,
     Div, ElementId, Entity, FocusHandle, Focusable as _, Global, Interactivity, Length,
-    MouseButton, MouseClickEvent, MouseDownEvent, Pixels, Point, ScrollWheelEvent, SharedString,
-    Size, Stateful, StyleRefinement, Window, anchored, deferred, div, phi, point, px, svg,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    SharedString, Size, Stateful, StyleRefinement, Window, anchored, deferred, div, phi, point, px,
+    svg,
 };
 
 use crate::Artwork;
@@ -24,7 +25,7 @@ use crate::separator::Separator;
 use crate::shield::Shield;
 use crate::table::{SelectNext, SelectPrevious};
 use crate::theme::ActiveTheme as _;
-use crate::tooltip::{Perch, Tipped as _};
+use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
 pub const MENU_CONTEXT: &str = "Menu";
 
@@ -36,17 +37,20 @@ const SUBMENU_TOP: Pixels = px(-14.);
 const WINDOW_MARGIN: Pixels = px(8.);
 pub(crate) const TRIGGER_GAP: Pixels = px(4.);
 const PANEL_SLACK: Pixels = px(6.);
-/// How far the pointer has to travel from where a context menu was opened before letting go of
-/// the button picks the item under it. A plain click never moves this far, so it only opens the
-/// menu, while a press held and dragged onto an item behaves the way a context menu is expected
-/// to.
-const HOLD_REACH: f64 = 8.;
+/// How far the pointer has to travel from where the button went down before letting go of it over
+/// an item picks that item. A plain click never moves this far, so it only opens the menu.
+pub(crate) const HOLD_REACH: f64 = 8.;
 const SAFE_X: Pixels = px(6.);
 const SAFE_Y: Pixels = px(12.);
 const NEAR: usize = Near::InnerBar as usize + 1;
+/// Paints a menu over a `Dropdown` panel, so a context menu opened from a field or from a row in
+/// the panel is never drawn under it.
+const PRIORITY: usize = 2;
 
 type Close = Rc<dyn Fn(&(), &mut Window, &mut App) + 'static>;
 type Action = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type StillHeld = Rc<dyn Fn(&App) -> bool>;
+type Header = Box<dyn FnOnce(Option<MenuPress>) -> AnyElement + 'static>;
 
 #[derive(Default)]
 struct Escape(Rc<RefCell<Option<Close>>>);
@@ -294,13 +298,21 @@ impl MenuSearch {
         let own = self.input.read(cx).focus_handle(cx);
         let before = window.focused(cx).filter(|focus| *focus != own);
         *self.restore.borrow_mut() = Some(before);
-        window.focus(&own, cx);
+        // This runs while the frame draws, so focusing now would report two focused nodes to the
+        // accessibility tree. Focus after the frame instead, unless the menu has closed by then.
+        let restore = self.restore.clone();
+        window.defer(cx, move |window, cx| {
+            if restore.borrow().is_some() {
+                window.focus(&own, cx);
+            }
+        });
     }
 
     /// Empties the field and returns focus to where it was before `hold`. Without that, focus
     /// stays on a field that is no longer drawn and later actions reach no handler. Focus the
-    /// user already moved elsewhere stays where it is.
-    fn release(&self, window: &mut Window, cx: &mut App) {
+    /// user already moved elsewhere stays where it is. With `later` the focus moves once the frame
+    /// has drawn, for a release that runs while one draws.
+    fn release(&self, later: bool, window: &mut Window, cx: &mut App) {
         let Some(restore) = self.restore.borrow_mut().take() else {
             return;
         };
@@ -309,9 +321,11 @@ impl MenuSearch {
         if !self.input.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
-        match restore {
-            Some(focus) => window.focus(&focus, cx),
-            None => window.blur(cx),
+        match (restore, later) {
+            (Some(focus), false) => window.focus(&focus, cx),
+            (Some(focus), true) => crate::focus_after_frame(&focus, window, cx),
+            (None, false) => crate::release_focus(window, cx),
+            (None, true) => window.defer(cx, crate::release_focus),
         }
     }
 
@@ -575,6 +589,43 @@ impl MenuItem {
     }
 }
 
+/// The press that opened a menu, which picks the row it is released over. A header drawn with
+/// `Menu::header_with_press` gets it too, so its own buttons can be picked the same way.
+#[derive(Clone)]
+pub struct MenuPress {
+    button: MouseButton,
+    at: Point<Pixels>,
+    /// Whether the press still counts, for a menu whose last frame can outlive the press.
+    still_held: Option<StillHeld>,
+}
+
+impl MenuPress {
+    /// The button whose release picks what it lands on.
+    pub fn button(&self) -> MouseButton {
+        self.button
+    }
+
+    /// The click that letting go at `event` makes, or `None` when the pointer stayed within
+    /// `HOLD_REACH` of where the button went down or the press has already ended.
+    pub fn release(&self, event: &MouseUpEvent, cx: &App) -> Option<ClickEvent> {
+        if (event.position - self.at).magnitude() <= HOLD_REACH
+            || self.still_held.as_ref().is_some_and(|held| !held(cx))
+        {
+            return None;
+        }
+        Some(ClickEvent::Mouse(MouseClickEvent {
+            down: MouseDownEvent {
+                button: self.button,
+                position: self.at,
+                modifiers: event.modifiers,
+                click_count: 1,
+                first_mouse: false,
+            },
+            up: event.clone(),
+        }))
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Menu {
     base: Stateful<Div>,
@@ -586,13 +637,13 @@ pub struct Menu {
     priority: usize,
     deferred: bool,
     scrollbar: Option<Entity<Scrollbar>>,
-    header: Option<AnyElement>,
+    header: Option<Header>,
     search: Option<MenuSearch>,
     hover_guard: Option<SubmenuState>,
     /// The states of the submenus this submenu sits inside, outermost first.
     outer: Vec<SubmenuState>,
     trigger: Option<Trigger>,
-    pressed: Option<Point<Pixels>>,
+    pressed: Option<MenuPress>,
     above: bool,
     /// How far from its trigger the panel opens when it stands beside it rather than under it.
     beside: Option<Pixels>,
@@ -607,7 +658,7 @@ impl Menu {
             name: None,
             dismiss: None,
             action: None,
-            priority: 1,
+            priority: PRIORITY,
             deferred: true,
             scrollbar: None,
             header: None,
@@ -653,10 +704,29 @@ impl Menu {
         self
     }
 
-    /// Where the button that opened the menu went down. A menu that knows this lets go of the
-    /// button over an item to pick it, as long as the pointer moved `HOLD_REACH` away first.
+    /// Where the right button that opened a context menu went down. Letting go of it over an
+    /// item picks that item, as long as the pointer moved `HOLD_REACH` away first.
     pub(crate) fn pressed_at(mut self, at: Point<Pixels>) -> Self {
-        self.pressed = Some(at);
+        self.pressed = Some(MenuPress {
+            button: MouseButton::Right,
+            at,
+            still_held: None,
+        });
+        self
+    }
+
+    /// Where the left button held on the trigger went down, picking an item on release like
+    /// `pressed_at`. A release is ignored once `still_held` says the press has ended.
+    pub(crate) fn held_at(
+        mut self,
+        at: Point<Pixels>,
+        still_held: impl Fn(&App) -> bool + 'static,
+    ) -> Self {
+        self.pressed = Some(MenuPress {
+            button: MouseButton::Left,
+            at,
+            still_held: Some(Rc::new(still_held)),
+        });
         self
     }
 
@@ -700,14 +770,26 @@ impl Menu {
     }
 
     pub fn header(mut self, header: impl IntoElement) -> Self {
-        self.header = Some(header.into_any_element());
+        let header = header.into_any_element();
+        self.header = Some(Box::new(move |_| header));
+        self
+    }
+
+    /// Draws the header `build` makes from the press that opened the menu, so a button in it
+    /// can be picked by letting go of that press over it, the way a row can.
+    pub fn header_with_press<E: IntoElement>(
+        mut self,
+        build: impl FnOnce(Option<MenuPress>) -> E + 'static,
+    ) -> Self {
+        self.header = Some(Box::new(move |press| build(press).into_any_element()));
         self
     }
 
     /// Draws `search` as the header. The arrow keys and Enter then walk and pick the rows
     /// that can be clicked, and the field keeps focus for as long as the menu is drawn.
     pub fn search(mut self, search: MenuSearch) -> Self {
-        self.header = Some(search.input.clone().into_any_element());
+        let input = search.input.clone();
+        self.header = Some(Box::new(move |_| input.into_any_element()));
         self.search = Some(search);
         self
     }
@@ -766,6 +848,7 @@ impl RenderOnce for Menu {
             above,
             beside,
         } = self;
+        let header = header.map(|header| header(pressed.clone()));
 
         if let Some(search) = search.as_ref() {
             search.hold(window, cx);
@@ -777,7 +860,7 @@ impl RenderOnce for Menu {
             };
             match submenu.state.is_open() {
                 true => submenu.state.held.set(!inner.query(cx).is_empty()),
-                false => inner.release(window, cx),
+                false => inner.release(true, window, cx),
             }
             searches.push(inner.clone());
         }
@@ -853,6 +936,7 @@ impl RenderOnce for Menu {
             })
             .collect();
         let (row_window, row_cx) = (&mut *window, &mut *cx);
+        let row_press = pressed.clone();
         let rows = items.into_iter().enumerate().map(move |(place, item)| {
             let MenuItem {
                 id,
@@ -903,6 +987,7 @@ impl RenderOnce for Menu {
             let leading = leading.filter(|_| !has_artwork && icon.is_none());
             let detailed = detail.is_some();
             let pressable = press.is_some() && !disabled;
+            let pressed = row_press.clone().filter(|_| !disabled);
             let row_id = id.clone();
             // The row keeps its hover fill for a short fade after the pointer leaves. It feeds the
             // glow itself, since a row with a submenu already listens for hover.
@@ -991,7 +1076,10 @@ impl RenderOnce for Menu {
                                         .when_some(face, |this, family| {
                                             this.font(gpui::font(family))
                                         })
-                                        .child(label),
+                                        .child(
+                                            ClippedText::new("label", label)
+                                                .quiet(tooltip.is_some()),
+                                        ),
                                 )
                                 .when_some(detail, |this, detail| this.child(detail)),
                         ),
@@ -1028,21 +1116,11 @@ impl RenderOnce for Menu {
                             action(event, window, cx);
                         }
                     })
-                    .when_some(pressed.filter(|_| !disabled), |this, from| {
-                        this.on_mouse_up(MouseButton::Right, move |event, window, cx| {
-                            if (event.position - from).magnitude() <= HOLD_REACH {
+                    .when_some(pressed.clone(), |this, press| {
+                        this.on_mouse_up(press.button(), move |event, window, cx| {
+                            let Some(click) = press.release(event, cx) else {
                                 return;
-                            }
-                            let click = ClickEvent::Mouse(MouseClickEvent {
-                                down: MouseDownEvent {
-                                    button: MouseButton::Right,
-                                    position: from,
-                                    modifiers: event.modifiers,
-                                    click_count: 1,
-                                    first_mouse: false,
-                                },
-                                up: event.clone(),
-                            });
+                            };
                             released(&click, window, cx);
                             if let Some(action) = release_action.as_ref() {
                                 action(&click, window, cx);
@@ -1133,7 +1211,7 @@ impl RenderOnce for Menu {
                     .flex_col()
                     .overflow_y_scroll()
                     .track_scroll(scrollbar.read(cx).scroll())
-                    .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+                    .on_scroll(move |event: &ScrollEvent, window, cx| {
                         if event.delta.precise() {
                             return;
                         }
@@ -1286,6 +1364,9 @@ impl RenderOnce for Menu {
                 })
             })
             .occlude()
+            // A press on the panel leaves the keyboard in the field it was in, so a context menu
+            // opened from a row in a field's dropdown does not put the dropdown away.
+            .capture_any_mouse_down(|_, window, cx| crate::input::keep_focus(window, cx))
             .child(body);
         if let Some(dismiss) = dismiss.clone().filter(|_| shielded) {
             arm(dismiss, cx);
@@ -1297,10 +1378,13 @@ impl RenderOnce for Menu {
         // rise was over, which reads as a blink. The frost is a sibling underneath instead,
         // sized to the panel and fading in on the same curve.
         // A context menu opened somewhere else is another showing of the same element, so the
-        // one before it still fades out where it stood.
-        let turn = pressed.map_or(0, |at| {
-            u64::from(f32::from(at.x).to_bits()) << 32 | u64::from(f32::from(at.y).to_bits())
-        });
+        // one before it still fades out where it stood. A menu held open from its trigger stays
+        // the same showing once the button comes up, so it does not rise a second time.
+        let turn = pressed
+            .filter(|press| press.button == MouseButton::Right)
+            .map_or(0, |MenuPress { at, .. }| {
+                u64::from(f32::from(at.x).to_bits()) << 32 | u64::from(f32::from(at.y).to_bits())
+            });
         let frosted = Linger::new(
             "menu-linger",
             div()
@@ -1451,7 +1535,7 @@ fn grown(bounds: Bounds<Pixels>, x: Pixels, y: Pixels) -> Bounds<Pixels> {
 /// Hands focus back from every search in `searches`, before the menu holding them goes away.
 pub(crate) fn release(searches: &[MenuSearch], window: &mut Window, cx: &mut App) {
     for search in searches {
-        search.release(window, cx);
+        search.release(false, window, cx);
     }
 }
 

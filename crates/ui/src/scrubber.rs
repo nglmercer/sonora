@@ -18,6 +18,8 @@ const BUBBLE: f32 = 7.;
 const LIFT: Pixels = px(12.);
 /// How far one screen reader step moves the slider, as a share of its length.
 const STEP: f32 = 0.05;
+/// The smallest a thumb that grows as a layer is drawn, since a layer cannot scale to nothing.
+const LEAST_SCALE: f32 = 0.01;
 
 type Slide = Box<dyn Fn(&f32, &mut Window, &mut App) + 'static>;
 type Release = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App) + 'static>;
@@ -108,6 +110,16 @@ pub struct Scrubber {
     bubble: Option<(f32, SharedString)>,
     ranges: Vec<(f32, f32, Hsla)>,
     lift: Pixels,
+    /// How thick the track draws, as a multiple of its usual thickness.
+    thickness: f32,
+    /// How big the thumb draws, as a multiple of its usual size.
+    thumb_scale: f32,
+    /// Whether the line and thumb lay out off the device pixel grid, for a frame where their size
+    /// animates.
+    off_grid: bool,
+    /// How far the hit area of a horizontal scrubber reaches over the middle of its line, when
+    /// not half its height.
+    above: Option<Pixels>,
     on_move: Option<Slide>,
     on_release: Option<Release>,
 }
@@ -129,9 +141,45 @@ impl Scrubber {
             bubble: None,
             ranges: Vec::new(),
             lift: LIFT,
+            thickness: 1.,
+            thumb_scale: 1.,
+            off_grid: false,
+            above: None,
             on_move: None,
             on_release: None,
         }
+    }
+
+    /// Draws the track `scale` times as thick as usual. The hit area stays as tall as it was, so
+    /// a track that swells under the pointer never moves the pointer off itself.
+    pub fn thickness(mut self, scale: f32) -> Self {
+        self.thickness = scale;
+        self
+    }
+
+    /// Draws the thumb `scale` times its usual size about the same middle. The track still
+    /// starts and ends where it would for a full-size thumb, so a thumb that grows or shrinks
+    /// never moves the track.
+    pub fn thumb_scale(mut self, scale: f32) -> Self {
+        self.thumb_scale = scale.max(0.);
+        self
+    }
+
+    /// Lays the line and its fill out off the device pixel grid while `off` holds, so a thickness
+    /// that animates moves smoothly rather than a pixel at a time. The thumb then keeps its full
+    /// size and is scaled as a finished layer, the way a lyric line grows, so it keeps its round
+    /// shape at every step. Leave it off at rest, where the grid keeps their edges crisp.
+    pub fn off_grid(mut self, off: bool) -> Self {
+        self.off_grid = off;
+        self
+    }
+
+    /// Lets the hit area of a horizontal scrubber reach only `above` over the middle of its line,
+    /// for a line that stands close under something else the pointer aims at. It reaches as far
+    /// below as before.
+    pub fn reach_above(mut self, above: Pixels) -> Self {
+        self.above = Some(above);
+        self
     }
 
     pub fn bubble(mut self, fraction: f32, text: impl Into<SharedString>) -> Self {
@@ -219,7 +267,6 @@ impl Styled for Scrubber {
 impl RenderOnce for Scrubber {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = cx.theme().metrics.pad;
-        let line = track(pad);
         let pin = thumb(pad);
         let reach = hit(pad);
         let bubble_width = px((pad / px(1.) * BUBBLE).round());
@@ -243,10 +290,31 @@ impl RenderOnce for Scrubber {
             bubble,
             ranges,
             lift,
+            thickness,
+            thumb_scale,
+            off_grid,
+            above,
             on_move,
             on_release,
         } = self;
+        let line = track(pad) * thickness;
+        let layered = off_grid && thumb_scale != 1.;
+        let dot = match layered {
+            true => pin,
+            false => pin * thumb_scale,
+        };
+        let knob = move |node: Div| {
+            node.size(dot)
+                .rounded_full()
+                .bg(thumb)
+                .when(layered, |node| {
+                    node.layer_scale(thumb_scale.max(LEAST_SCALE))
+                })
+        };
         let overrides = std::mem::take(base.style());
+        // gpui rounds the lengths of every node that keeps the grid, so each node of the line has
+        // to leave it, not only the root.
+        let lay = move |node: Div| node.when(off_grid, |node| node.pixel_snap(false));
 
         let state = Rc::new(ScrubberState {
             id: id.clone(),
@@ -327,21 +395,21 @@ impl RenderOnce for Scrubber {
             .collect();
 
         let bar = match vertical {
-            true => div()
+            true => lay(div())
                 .relative()
                 .h_full()
                 .w(line)
                 .rounded_full()
                 .bg(empty)
                 .child(
-                    div()
+                    lay(div())
                         .absolute()
                         .left_0()
                         .right_0()
                         .top(inset)
                         .bottom(inset)
                         .child(
-                            div()
+                            lay(div())
                                 .absolute()
                                 .left_0()
                                 .right_0()
@@ -351,7 +419,7 @@ impl RenderOnce for Scrubber {
                                 .bg(filled),
                         )
                         .children(ranges.into_iter().map(|(start, end, color)| {
-                            div()
+                            lay(div())
                                 .absolute()
                                 .left_0()
                                 .right_0()
@@ -361,16 +429,13 @@ impl RenderOnce for Scrubber {
                                 .bg(color)
                         }))
                         .when(enabled, |this| {
-                            this.child(
-                                div()
+                            this.child(knob(
+                                lay(div())
                                     .absolute()
-                                    .left((line - pin) / 2.)
+                                    .left((line - dot) / 2.)
                                     .bottom(relative(fraction))
-                                    .mb(Pixels::ZERO - pin / 2.)
-                                    .size(pin)
-                                    .rounded_full()
-                                    .bg(thumb),
-                            )
+                                    .mb(Pixels::ZERO - dot / 2.),
+                            ))
                         })
                         .when_some(bubble, |this, (at, text)| {
                             this.child(
@@ -403,21 +468,22 @@ impl RenderOnce for Scrubber {
                             )
                         }),
                 ),
-            false => div()
+            false => lay(div())
                 .relative()
                 .w_full()
                 .h(line)
+                .when_some(above, |this, above| this.mt(above - line / 2.))
                 .rounded_full()
                 .bg(empty)
                 .child(
-                    div()
+                    lay(div())
                         .absolute()
                         .top_0()
                         .bottom_0()
                         .left(inset)
                         .right(inset)
                         .child(
-                            div()
+                            lay(div())
                                 .absolute()
                                 .top_0()
                                 .bottom_0()
@@ -427,7 +493,7 @@ impl RenderOnce for Scrubber {
                                 .bg(filled),
                         )
                         .children(ranges.into_iter().map(|(start, end, color)| {
-                            div()
+                            lay(div())
                                 .absolute()
                                 .top_0()
                                 .bottom_0()
@@ -437,16 +503,13 @@ impl RenderOnce for Scrubber {
                                 .bg(color)
                         }))
                         .when(enabled, |this| {
-                            this.child(
-                                div()
+                            this.child(knob(
+                                lay(div())
                                     .absolute()
-                                    .top((line - pin) / 2.)
+                                    .top((line - dot) / 2.)
                                     .left(relative(fraction))
-                                    .ml(Pixels::ZERO - pin / 2.)
-                                    .size(pin)
-                                    .rounded_full()
-                                    .bg(thumb),
-                            )
+                                    .ml(Pixels::ZERO - dot / 2.),
+                            ))
                         })
                         .when_some(bubble, |this, (at, text)| {
                             this.child(
@@ -481,6 +544,7 @@ impl RenderOnce for Scrubber {
         };
 
         let mut scrubber = base
+            .when(off_grid, |this| this.pixel_snap(false))
             .role(gpui::accesskit::Role::Slider)
             .aria_numeric_value(f64::from(fraction))
             .aria_min_numeric_value(0.)
@@ -506,7 +570,10 @@ impl RenderOnce for Scrubber {
             .when_else(
                 vertical,
                 |this| this.justify_center().h_full().w(reach),
-                |this| this.items_center().w_full().h(reach),
+                |this| match above {
+                    Some(above) => this.items_start().w_full().h(above + reach / 2.),
+                    None => this.items_center().w_full().h(reach),
+                },
             )
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})

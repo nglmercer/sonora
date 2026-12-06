@@ -5,13 +5,14 @@ use gpui::{
     WeakEntity, Window, div, px,
 };
 use i18n::t;
-use state::{AppSettings, GenreDetails, Playback, Sonora};
+use state::{AppSettings, GenreDetails, Playback, Shelf, Sonora};
 use ui::{ActiveTheme as _, Mode, Popovers, Scrollbar, Scroller, Skeleton, Text, vacant};
 
-use crate::chrome::{Chrome, Toolbar, Tooled, tools};
+use crate::chrome::{Chrome, Tool, Toolbar, Tooled, tools};
 use crate::shared::cells;
-use crate::shared::shelves::Shelves;
+use crate::shared::shelves::{self, Shelves};
 use crate::shared::trouble;
+use music::{Genre, GenreItem, GenreSection};
 
 /// How wide the title skeleton reaches while the genre name is on its way.
 const TITLE_SKELETON: Pixels = px(240.);
@@ -80,12 +81,16 @@ impl Tooled for GenreView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, cx: &App) -> Vec<Tool> {
         let viewed = self.me.clone();
 
-        vec![tools::views(&self.popovers, self.mode, move |mode, cx| {
-            viewed.update(cx, |view, cx| view.set_mode(mode, cx)).ok();
-        })]
+        let directory = category_directory(&self.detail.read(cx).sections()).is_some();
+        vec![
+            tools::views(&self.popovers, self.mode, move |mode, cx| {
+                viewed.update(cx, |view, cx| view.set_mode(mode, cx)).ok();
+            })
+            .shown(!directory),
+        ]
     }
 }
 
@@ -94,7 +99,7 @@ impl GenreView {
     /// again is the retry, since a failed load leaves the page empty.
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.detail.read(cx).id()?.to_owned();
-        let reason = match trouble::unreachable(&id, cx) {
+        let reason = match trouble::unreachable(Shelf::of(&id), cx) {
             true => None,
             false => Some(self.detail.read(cx).error()?.to_owned()),
         };
@@ -143,12 +148,20 @@ impl Render for GenreView {
         let sections = detail.sections();
         let empty = !loading && sections.is_empty();
         let (mode, width) = (self.mode, self.width);
-        let shelves = self
-            .shelves
-            .update(cx, |shelves, cx| match loading && sections.is_empty() {
-                true => shelves.pending(width, cx),
-                false => vec![shelves.render(sections, mode, width, window, cx)],
-            });
+        let shelves = match category_directory(&sections) {
+            Some(categories) => vec![shelves::categories(
+                "genre-directory",
+                &categories,
+                width,
+                cx,
+            )],
+            None => self
+                .shelves
+                .update(cx, |shelves, cx| match loading && sections.is_empty() {
+                    true => shelves.pending(width, window, cx),
+                    false => vec![shelves.render(sections, mode, width, window, cx)],
+                }),
+        };
 
         div()
             .flex()
@@ -157,9 +170,10 @@ impl Render for GenreView {
             .child(
                 Scroller::new("genre", &self.scrollbar)
                     .hold()
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
                     .py(pad)
-                    .px(pad + crate::chrome::Chrome::margin(window, cx))
+                    .map(|page| crate::chrome::Chrome::sides(pad, window, cx).pad(page))
                     .child(
                         div()
                             .flex()
@@ -200,4 +214,19 @@ impl Render for GenreView {
             )
             .into_any_element()
     }
+}
+
+/// A directory from See all contains only subcategories, which are easier to scan together.
+fn category_directory(sections: &[GenreSection]) -> Option<Vec<Genre>> {
+    if sections.is_empty() {
+        return None;
+    }
+    sections
+        .iter()
+        .flat_map(|section| &section.items)
+        .map(|item| match item {
+            GenreItem::Genre(genre) => Some(genre.clone()),
+            _ => None,
+        })
+        .collect()
 }

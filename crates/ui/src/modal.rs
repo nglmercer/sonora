@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, Global, MouseButton, Pixels,
-    Point, ScrollWheelEvent, SharedString, StyleRefinement, Subscription, Window, WindowId,
-    anchored, deferred, div, point, px,
+    Point, ScrollEvent, SharedString, StyleRefinement, Subscription, Window, WindowId, anchored,
+    deferred, div, point, px,
 };
 
 use crate::button::Button;
@@ -104,8 +104,6 @@ pub struct Modal {
     detail: Option<SharedString>,
     body: Vec<AnyElement>,
     actions: Vec<AnyElement>,
-    /// What sits at the end of the title row, before the close button.
-    trailing: Option<AnyElement>,
     dismiss: Option<Dismiss>,
     close_button: bool,
 }
@@ -120,7 +118,6 @@ impl Modal {
             detail: None,
             body: Vec::new(),
             actions: Vec::new(),
-            trailing: None,
             dismiss: None,
             close_button: false,
         }
@@ -140,13 +137,6 @@ impl Modal {
     /// outlines a ghost button.
     pub fn action(mut self, action: Button) -> Self {
         self.actions.push(action.answer().into_any_element());
-        self
-    }
-
-    /// Puts an element at the end of the title row, for a side door out of the dialog that
-    /// does not belong among its answers.
-    pub fn trailing(mut self, element: impl IntoElement) -> Self {
-        self.trailing = Some(element.into_any_element());
         self
     }
 
@@ -195,7 +185,6 @@ impl RenderOnce for Modal {
             detail,
             body,
             actions,
-            trailing,
             dismiss,
             close_button,
         } = self;
@@ -321,8 +310,7 @@ impl RenderOnce for Modal {
                                                 .child(detail),
                                         )
                                     }),
-                            )
-                            .children(trailing),
+                            ),
                     )
                     .children(close.map(|close| {
                         div()
@@ -365,9 +353,9 @@ impl RenderOnce for Modal {
                                         .pb(tail)
                                         .overflow_y_scroll()
                                         .track_scroll(scroller.read(cx).scroll())
-                                        .on_scroll_wheel({
+                                        .on_scroll({
                                             let gliding = scroller.clone();
-                                            move |event: &ScrollWheelEvent, window, cx| {
+                                            move |event: &ScrollEvent, window, cx| {
                                                 if event.delta.precise() {
                                                     return;
                                                 }

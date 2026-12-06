@@ -1,6 +1,7 @@
 # track menu
 menu-new-playlist = 새 플레이리스트
 menu-import-playlist = 플레이리스트 가져오기…
+menu-playlist-from-folder = 폴더에서 플레이리스트 만들기…
 menu-no-playlists = 플레이리스트 없음
 menu-search-playlists = 플레이리스트 검색
 menu-save-library = 라이브러리
@@ -17,7 +18,7 @@ menu-remove-tracks-from-history = { $count ->
 menu-download = 다운로드
 menu-remove-download = 다운로드 항목 제거
 menu-downloading = 다운로드 중입니다. 중지하려면 클릭
-menu-song-radio = 곡 라디오로 이동
+menu-start-radio = 라디오 시작
 menu-go-to-album = 앨범으로 이동
 menu-go-to-artist = 아티스트로 이동
 menu-go-to-playlist = 플레이리스트로 이동
@@ -119,6 +120,32 @@ playlist-again-title = 다시 추가하시겠습니까?
 playlist-again-confirm = 이 트랙은 이미 “{ $name }”에 있습니다. 중복해서 추가하시겠습니까?
 playlist-again-add = 다시 추가
 
+# station editor
+station-create = 새 방송국
+station-create-title = 새 라디오 방송국
+station-edit-title = 라디오 방송국 편집
+station-delete-title = 라디오 방송국 제거
+station-name = 이름
+station-name-placeholder = 방송국 이름
+station-name-missing = 방송국 이름을 입력하세요.
+station-address = 스트림 주소
+station-address-placeholder = https://example.com/stream.mp3
+station-address-wrong = http:// 또는 https://로 시작하는 주소를 입력하세요.
+station-homepage = 웹사이트
+station-homepage-placeholder = 선택 사항
+station-cover = 로고
+station-cover-placeholder = 이미지 주소 (선택 사항)
+station-cover-choose = 사진 선택
+station-play = 재생
+station-website = 웹사이트 열기
+station-copy-address = 스트림 주소 복사
+station-edit = 편집
+station-remove = 제거
+stations-import = 방송국 가져오기
+stations-export = 방송국 내보내기
+menu-import-stations = 방송국 가져오기…
+menu-export-stations = 방송국 내보내기…
+
 # confirm
 
 # cover viewer
@@ -137,3 +164,6 @@ confirm-remove-soloist = Sonora가 Soloist 프로그램, API 키 및 로그인 �
 confirm-remove-downloads-title = 모든 다운로드 항목을 제거하시겠습니까?
 confirm-remove-downloads = 모든 서비스에서 다운로드한 모든 곡이 이 컴퓨터에서 삭제됩니다. 다시 다운로드하기 전까지는 스트리밍으로 재생됩니다.
 confirm-delete-named = “{ $name }”을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.
+confirm-open-website-title = 웹사이트를 여시겠습니까?
+confirm-open-website = 브라우저에서 { $url }을(를) 엽니다.
+confirm-continue = 계속

@@ -143,9 +143,9 @@ impl Render for Members {
             .flex_none()
             .items_center()
             .h(snapped(theme.metrics.header, window))
-            .px_2()
-            .border_b_1()
-            .border_color(theme.border)
+            // The title starts where the queue's section labels do.
+            .pl_4()
+            .pr_2()
             .child(eyebrow(t!("members-title"), cx));
         let root = div()
             .id("members")
@@ -224,7 +224,13 @@ impl Render for Members {
                         })
                         .child(jam::face(member, theme.metrics.control_small)),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(shown))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(ui::ClippedText::new("name", shown)),
+                )
                 .when(picked, |this| {
                     this.child(
                         svg()
@@ -290,7 +296,7 @@ impl Render for Members {
                                 .truncate()
                                 .text_size(theme.text(Text::Small))
                                 .text_color(theme.muted_foreground)
-                                .child(status),
+                                .child(ui::ClippedText::new("status", status)),
                         ),
                 )
                 .child(

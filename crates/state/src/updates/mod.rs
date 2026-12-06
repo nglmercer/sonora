@@ -3,7 +3,7 @@ mod install;
 mod staged;
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use gpui::{Context, Entity, SharedString, Subscription, Task};
 use i18n::t;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::task::AbortHandle;
 
 use crate::{AppSettings, Io, Outcome, Toast, Toasts, join};
 use install::Install;
@@ -31,6 +32,8 @@ const NIGHTLY_TITLE: &str = "Nightly ";
 const SHORT_COMMIT: usize = 7;
 /// The steps a download counts its progress in, so it fits an atomic integer.
 const PROGRESS_STEPS: f32 = 10_000.;
+/// How many downloaded chunks may wait for the disk before the download waits too.
+const KEPT_CHUNKS: usize = 16;
 /// How often a running Sonora asks GitHub again, so a copy left open in the tray for days still
 /// hears about a release.
 const POLL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -39,7 +42,7 @@ const POLL: Duration = Duration::from_secs(6 * 60 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Held while an update is prepared or cleared away.
 static STAGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const AGENT: &str = concat!(
+pub(crate) const AGENT: &str = concat!(
     "sonora/",
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/sonorahq/sonora)"
@@ -213,7 +216,7 @@ impl Updates {
         let mut updates = Self {
             state: UpdateState::Quiet,
             settings,
-            http: reqwest::Client::new(),
+            http: music::tls::client(),
             io,
             task: None,
             channel,
@@ -397,20 +400,21 @@ impl Updates {
 
         let http = self.http.clone();
         let io = self.io.clone();
-        // A fresh counter, so a download the listener closed earlier and that still runs on
-        // tokio writes where nothing reads.
+        // A fresh counter, so an abandoned download that has not stopped yet writes where
+        // nothing reads.
         let progress = Arc::new(AtomicU32::new(0));
         self.progress = progress.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let fetched =
-                join(io.spawn(async move {
-                    download(&http, &package, &sums, &version, &progress).await
-                }))
-                .await;
-            let applied = match fetched {
-                Ok(path) => join(io.spawn_blocking(move || Install::current().apply(&path))).await,
-                Err(error) => Err(error),
-            };
+            let install = io.spawn(async move {
+                let _staging = STAGING.lock().await;
+                let path = download(&http, &package, &sums, &version, &progress).await?;
+                tokio::task::spawn_blocking(move || Install::current().apply(path)).await?
+            });
+            // Dropping this task abandons the install, so the tokio side stops with it rather
+            // than putting in a release the listener walked away from.
+            let _abandon =
+                DropGuard::new(install.abort_handle(), |handle: AbortHandle| handle.abort());
+            let applied = join(install).await;
             this.update(cx, |this, cx| this.finish(applied, cx)).ok();
         }));
     }
@@ -680,7 +684,7 @@ async fn stage(http: &reqwest::Client, release: &Release, channel: Channel) -> R
         .as_deref()
         .context("the release has no checksums")?;
     let path = download(http, package, sums, &release.version, &AtomicU32::new(0)).await?;
-    let prepared = tokio::task::spawn_blocking(move || Install::current().prepare(&path)).await??;
+    let prepared = tokio::task::spawn_blocking(move || Install::current().prepare(path)).await??;
     Ok(Staged {
         version: release.version.clone(),
         channel,
@@ -690,7 +694,7 @@ async fn stage(http: &reqwest::Client, release: &Release, channel: Channel) -> R
 }
 
 /// Streams the asset into the update folder while hashing it, and keeps it only when the hash
-/// matches the one the release lists. How far it has got goes into `progress` in
+/// matches the one the release lists. The file is deleted when the returned path is dropped. How far it has got goes into `progress` in
 /// [`PROGRESS_STEPS`] whenever the server says how large the asset is.
 async fn download(
     http: &reqwest::Client,
@@ -698,7 +702,7 @@ async fn download(
     sums: &str,
     version: &str,
     progress: &AtomicU32,
-) -> Result<PathBuf> {
+) -> Result<tempfile::TempPath> {
     let listed = http
         .get(sums)
         .header("User-Agent", AGENT)
@@ -726,34 +730,59 @@ async fn download(
         .error_for_status()
         .context("the update is missing")?;
 
-    let folder = staged::folder().unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&folder).context("cannot make the update folder")?;
-    let path = folder.join(format!("sonora-{version}-{}", package.name));
-    let mut file = std::fs::File::create(&path).context("cannot keep the update")?;
+    // The disk and the hash take each chunk on a blocking thread, so a slow disk never holds up
+    // an async worker. A few chunks queue between them while the network runs ahead.
+    let (chunks, queued) = tokio::sync::mpsc::channel(KEPT_CHUNKS);
+    let prefix = format!("sonora-{version}-");
+    let suffix = format!("-{}", package.name);
+    let keeper = tokio::task::spawn_blocking(move || keep(queued, &prefix, &suffix));
     let total = response.content_length().filter(|total| *total > 0);
     let mut received = 0_u64;
-    let mut hasher = Sha256::new();
     while let Some(chunk) = response.chunk().await.context("cannot read the update")? {
-        hasher.update(&chunk);
-        file.write_all(&chunk).context("cannot keep the update")?;
         received += chunk.len() as u64;
+        // a keeper that stopped taking chunks failed, and says why below
+        if chunks.send(chunk).await.is_err() {
+            break;
+        }
         if let Some(total) = total {
             let done = (received as f32 / total as f32).min(1.);
             progress.store((done * PROGRESS_STEPS) as u32, Ordering::Relaxed);
         }
     }
-    drop(file);
+    drop(chunks);
+    let (path, checksum) = keeper.await.context("the update keeper failed")??;
+    if checksum != expected {
+        anyhow::bail!("the update does not match its checksum");
+    }
+    Ok(path)
+}
 
-    let checksum: String = hasher
+/// Writes every chunk `queued` brings into a new file of the update folder while hashing it, and
+/// gives the file and its SHA-256 once the download closes the queue. It blocks on the disk.
+fn keep(
+    mut queued: tokio::sync::mpsc::Receiver<impl AsRef<[u8]>>,
+    prefix: &str,
+    suffix: &str,
+) -> Result<(tempfile::TempPath, String)> {
+    let folder = staged::folder().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&folder).context("cannot make the update folder")?;
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(suffix)
+        .tempfile_in(&folder)
+        .context("cannot keep the update")?;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = queued.blocking_recv() {
+        hasher.update(chunk.as_ref());
+        file.write_all(chunk.as_ref())
+            .context("cannot keep the update")?;
+    }
+    let checksum = hasher
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    if checksum != expected {
-        std::fs::remove_file(&path).ok();
-        anyhow::bail!("the update does not match its checksum");
-    }
-    Ok(path)
+    Ok((file.into_temp_path(), checksum))
 }
 
 /// Whether `offered` on `channel` should replace the running build. Within the running build's

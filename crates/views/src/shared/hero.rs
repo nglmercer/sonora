@@ -7,7 +7,7 @@ use gpui::{
     MouseDownEvent, Pixels, Rems, SharedString, Stateful, Window, div, px, relative, rems,
 };
 use i18n::t;
-use music::{Album, Track};
+use music::{Album, Track, TrackId};
 use state::{Origin, Playback};
 use ui::{
     ActiveTheme as _, Artwork, Badge, Button, Flight, LEADING, MenuItem, Perch, Pin, Pinnable as _,
@@ -49,29 +49,33 @@ pub(crate) fn copyright_notices(album: &Album) -> Vec<SharedString> {
     }
 }
 
-pub(crate) fn release_date_label(value: &str) -> SharedString {
-    let parts: Vec<_> = value.split('-').collect();
-    if parts.len() != 3 {
-        return SharedString::from(value.to_owned());
-    }
-    let month = match parts[1] {
-        "01" => t!("month-1"),
-        "02" => t!("month-2"),
-        "03" => t!("month-3"),
-        "04" => t!("month-4"),
-        "05" => t!("month-5"),
-        "06" => t!("month-6"),
-        "07" => t!("month-7"),
-        "08" => t!("month-8"),
-        "09" => t!("month-9"),
-        "10" => t!("month-10"),
-        "11" => t!("month-11"),
-        "12" => t!("month-12"),
-        _ => return SharedString::from(value.to_owned()),
+pub(crate) fn release_date_label(value: music::ReleaseDate) -> SharedString {
+    let (year, month, day) = value.parts();
+    let year = format!("{year:04}");
+    let month = match month {
+        Some(1) => t!("month-1"),
+        Some(2) => t!("month-2"),
+        Some(3) => t!("month-3"),
+        Some(4) => t!("month-4"),
+        Some(5) => t!("month-5"),
+        Some(6) => t!("month-6"),
+        Some(7) => t!("month-7"),
+        Some(8) => t!("month-8"),
+        Some(9) => t!("month-9"),
+        Some(10) => t!("month-10"),
+        Some(11) => t!("month-11"),
+        Some(12) => t!("month-12"),
+        _ => return SharedString::from(year),
     };
-    let day = parts[2].trim_start_matches('0');
-
-    t!("date-full", month = &month, day = day, year = parts[0])
+    match day {
+        Some(day) => t!(
+            "date-full",
+            month = &month,
+            day = day.to_string(),
+            year = year
+        ),
+        None => t!("date-month-year", month = &month, year = year),
+    }
 }
 
 /// The line of facts under a hero title, joined by bullets. Its text items reach screen readers
@@ -153,9 +157,9 @@ impl Listing {
         }
     }
 
-    fn holds(&self, id: &str, cx: &App) -> bool {
+    fn holds(&self, id: &TrackId, cx: &App) -> bool {
         match self {
-            Self::Owned(tracks) => tracks.iter().any(|track| track.id.as_deref() == Some(id)),
+            Self::Owned(tracks) => tracks.iter().any(|track| track.id.as_ref() == Some(id)),
             Self::Listed(table) => tracks::holds(table, id, cx),
             Self::Origin(_) => false,
         }
@@ -315,7 +319,7 @@ impl RenderOnce for HeroPlayButton {
                 Some(origin) => playback.playing_from(&origin, cx),
                 None => playback
                     .track()
-                    .and_then(|track| track.id.as_deref())
+                    .and_then(|track| track.id.as_ref())
                     .filter(|current| self.listing.holds(current, cx))
                     .and_then(|_| playback.control()),
             }
@@ -356,7 +360,10 @@ pub(crate) struct PageHero {
     id: ElementId,
     title: SharedString,
     cover: Option<String>,
+    cover_preview: Option<String>,
     fallback: Option<SharedString>,
+    /// A glyph laid over the cover, see [`PageHero::glyph`].
+    glyph: Option<SharedString>,
     accent: bool,
     eyebrow: Option<SharedString>,
     meta: Option<AnyElement>,
@@ -376,7 +383,9 @@ impl PageHero {
             id: id.into(),
             title: title.into(),
             cover: None,
+            cover_preview: None,
             fallback: None,
+            glyph: None,
             accent: false,
             eyebrow: None,
             meta: None,
@@ -425,6 +434,12 @@ impl PageHero {
 
     /// Leaves the clickable cover undrawn while the cover viewer shows it, so the viewer's copy
     /// reads as this one lifted off the page and set back down.
+    /// Keeps the available cover visible until the replacement has decoded.
+    pub(crate) fn cover_preview(mut self, preview: Option<String>) -> Self {
+        self.cover_preview = preview.filter(|url| Some(url) != self.cover.as_ref());
+        self
+    }
+
     pub(crate) fn cover_away(mut self, away: bool) -> Self {
         self.cover_away = away;
         self
@@ -433,6 +448,13 @@ impl PageHero {
     /// The corner radius of the hero cover, which a cover flying to or from it eases towards.
     pub(crate) fn cover_radius(theme: &Theme) -> Pixels {
         theme.radius * 1.5
+    }
+
+    /// Marks the cover with `icon` under a veil while it shows a picture, as a folder's does
+    /// over the cover of a playlist inside it.
+    pub(crate) fn glyph(mut self, icon: impl Into<SharedString>) -> Self {
+        self.glyph = Some(icon.into());
+        self
     }
 
     pub(crate) fn fallback(mut self, icon: impl Into<SharedString>) -> Self {
@@ -541,12 +563,38 @@ impl RenderOnce for PageHero {
             .gap(COVER_GAP)
             .pb_6()
             .child({
-                let artwork = Artwork::new(self.cover)
-                    .size(art)
-                    .corner_radius(Self::cover_radius(&theme))
-                    .when(self.circle, Artwork::circle)
-                    .when_some(self.fallback, Artwork::fallback)
-                    .when(self.accent, Artwork::accent);
+                let preview = self.cover_preview;
+                let artwork = |url| {
+                    Artwork::new(url)
+                        .size(art)
+                        .corner_radius(Self::cover_radius(&theme))
+                        .when(self.circle, Artwork::circle)
+                        .when_some(self.fallback.clone(), Artwork::fallback)
+                        .when(self.accent, Artwork::accent)
+                };
+                let artwork = match preview {
+                    Some(preview) => div()
+                        .relative()
+                        .child(artwork(Some(preview)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .child(artwork(self.cover).overlay()),
+                        )
+                        .into_any_element(),
+                    None => match (self.glyph, self.cover.is_some()) {
+                        (Some(glyph), true) => ui::marked(
+                            artwork(self.cover),
+                            art,
+                            Self::cover_radius(&theme),
+                            glyph,
+                            cx,
+                        ),
+                        _ => artwork(self.cover).into_any_element(),
+                    },
+                };
                 let cover =
                     div()
                         .flex_none()
@@ -606,16 +654,13 @@ impl RenderOnce for PageHero {
                                     .min_w_0()
                                     .truncate()
                                     .tails()
-                                    .when(!self.title.is_empty(), |this| {
-                                        this.tip_label(self.title.clone(), Perch::Below)
-                                    })
                                     .when_some(drag_start, |this, drag_start: Rc<DragStart>| {
                                         this.on_mouse_down(
                                             MouseButton::Right,
                                             move |event, window, cx| drag_start(event, window, cx),
                                         )
                                     })
-                                    .child(self.title),
+                                    .child(ui::ClippedText::new("text", self.title)),
                             )
                             .when(self.explicit, |this| {
                                 this.child(

@@ -47,6 +47,18 @@ const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 /// burst has to stay quiet before it's considered over, so every file lands in one queue
 /// instead of racing the others in.
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
+/// What makes a smaller copy of a cover from each provider's image server. Each answers only for
+/// the urls its own provider hands out, so at most one of them rewrites any url.
+const THUMBNAILS: [fn(&str, u32) -> Option<String>; 8] = [
+    spotify::SpotifyProvider::thumbnail_at,
+    apple::AppleProvider::thumbnail_at,
+    youtube::YouTubeProvider::thumbnail_at,
+    tidal::TidalProvider::thumbnail_at,
+    deezer::DeezerProvider::thumbnail_at,
+    jellyfin::JellyfinProvider::thumbnail_at,
+    plex::PlexProvider::thumbnail_at,
+    subsonic::SubsonicProvider::thumbnail_at,
+];
 
 fn main() -> ExitCode {
     memory::tune();
@@ -87,18 +99,18 @@ fn main() -> ExitCode {
 
     let (sender, mut links) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
-    match single::claim(&args, sender.clone(), asked) {
-        single::Instance::First => {}
+    let _socket = match single::claim(&args, sender.clone(), asked) {
+        single::Instance::First(socket) => socket,
         single::Instance::Running => return ExitCode::SUCCESS,
         single::Instance::Failed => exit(1),
-    }
+    };
     // Only the instance that owns the socket may replace Sonora, never a hand-off to one that runs.
     if state::start_staged(!args.is_empty()) {
         return ExitCode::SUCCESS;
     }
-    // reqwest is built without a crypto provider, and opensubsonic still compiles aws-lc-rs in
-    // beside ring, so rustls cannot pick one by itself. Every client uses ring from here on. A
-    // second install only means another crate got there first.
+    // reqwest is built without a crypto provider, so a client built before this line panics.
+    // Every client uses ring from here on. A second install only means another crate got there
+    // first.
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -128,34 +140,39 @@ fn main() -> ExitCode {
         }
 
         let database = storage::Database::standard();
+        let spotify = Arc::new(
+            spotify::SpotifyProvider::from_env()
+                .with_browser_confirmation(|| i18n::t!("login-browser-confirmed").to_string()),
+        );
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
-            Arc::new(music::spotify::SpotifyProvider::from_env()),
-            Arc::new(music::apple::AppleProvider::new()),
-            Arc::new(music::youtube::YouTubeProvider::new()),
-            Arc::new(music::subsonic::SubsonicProvider::new()),
-            Arc::new(music::jellyfin::JellyfinProvider::new()),
-            Arc::new(music::deezer::DeezerProvider::new()),
-            Arc::new(music::tidal::TidalProvider::new()),
+            Arc::new(youtube::YouTubeProvider::new()),
+            spotify.clone(),
+            Arc::new(apple::AppleProvider::new()),
+            Arc::new(tidal::TidalProvider::new()),
+            Arc::new(deezer::DeezerProvider::new()),
+            Arc::new(jellyfin::JellyfinProvider::new()),
+            Arc::new(plex::PlexProvider::new()),
+            Arc::new(subsonic::SubsonicProvider::new()),
         ];
-        let local_provider: Arc<dyn music::MusicProvider> =
-            Arc::new(music::local::LocalProvider::new(
-                dirs::cache_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("sonora"),
-                database.clone(),
-                storage::Cache::standard(),
-            ));
+        let local_provider: Arc<dyn music::MusicProvider> = Arc::new(local::LocalProvider::new(
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("sonora"),
+            database.clone(),
+            storage::Cache::standard(),
+        ));
+        let lyrics_http = music::tls::client();
         let lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
-            Arc::new(music::local::LocalLyrics),
-            Arc::new(music::subsonic::SubsonicLyrics::new()),
-            Arc::new(music::jellyfin::JellyfinLyrics::new()),
-            Arc::new(music::spotify::SpotifyLyrics::from_env()),
-            Arc::new(music::youtube::YouTubeLyrics::new()),
-            Arc::new(music::binimum::Binimum::new()),
-            Arc::new(music::musixmatch::Musixmatch::new()),
-            Arc::new(music::lrclib::LrcLib::new()),
-            Arc::new(music::kugou::Kugou::new()),
-            Arc::new(music::netease::NetEase::new()),
+            Arc::new(local::LocalLyrics),
+            Arc::new(subsonic::SubsonicLyrics::new()),
+            Arc::new(jellyfin::JellyfinLyrics::new()),
+            Arc::new(plex::PlexLyrics::new()),
+            Arc::new(spotify.lyrics()),
+            Arc::new(youtube::YouTubeLyrics::new()),
+            Arc::new(lyric_sources::lrcred::LrcRed::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::lrclib::LrcLib::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::kugou::Kugou::new(lyrics_http.clone())),
+            Arc::new(lyric_sources::netease::NetEase::new(lyrics_http)),
         ];
         state::init(cx, io, database, providers, local_provider, lyrics);
         #[cfg(target_os = "windows")]
@@ -196,6 +213,7 @@ fn main() -> ExitCode {
                 .update(cx, |settings, cx| settings.set_system_theme(reported, cx));
         }
         ui::Theme::init(look, &overrides, cx);
+        ui::set_artwork_variants(thumbnail_at, cx);
 
         let lingers = tray::install(show_window, toggle_window, cx);
         if lingers {
@@ -296,6 +314,15 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
         let playback = Sonora::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.open_paths(paths, tail, cx));
     }
+}
+
+/// The smallest copy of `cover` its provider's image server holds that still covers `edge`
+/// physical pixels, so a 48 pixel row never downloads the art a page header shows. `None` keeps
+/// the url as it is.
+fn thumbnail_at(cover: &str, edge: u32) -> Option<String> {
+    THUMBNAILS
+        .iter()
+        .find_map(|thumbnail| thumbnail(cover, edge))
 }
 
 /// The page a link opens on, for the kinds of link that open a page.
@@ -421,6 +448,8 @@ fn open_window(cx: &mut App) {
                 traffic_light_position: Some(traffic_lights),
             }),
             inactive_frame_interval: saver.interval(),
+            // Low Power Mode and power-saver profiles would otherwise cap every frame at 30 fps.
+            low_power_frame_interval: None,
             is_movable: true,
             is_resizable: true,
             app_owns_titlebar_drag: true,

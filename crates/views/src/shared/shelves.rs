@@ -1,8 +1,9 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Axis, Context, Div, ElementId, Entity, EntityId, Pixels, Point, ScrollHandle,
-    ScrollWheelEvent, SharedString, Stateful, WeakEntity, Window, div, point, px,
+    AnyElement, App, Axis, Context, Div, ElementId, Entity, EntityId, Pixels, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, WeakEntity, Window, div, linear_color_stop,
+    linear_gradient, point, px,
 };
 use std::rc::Rc;
 
@@ -49,9 +50,9 @@ impl Shelves {
     }
 
     /// Draws loading rows through the page edges, with their headings inside the content inset.
-    pub(crate) fn pending(&self, width: Pixels, cx: &App) -> Vec<AnyElement> {
+    pub(crate) fn pending(&self, width: Pixels, window: &Window, cx: &App) -> Vec<AnyElement> {
         let theme = *cx.theme();
-        let layout = CardGrid::layout(width);
+        let layout = CardGrid::layout(width, window);
 
         (0..PENDING)
             .map(|shelf| {
@@ -150,7 +151,7 @@ impl Shelves {
         let theme = *cx.theme();
         let head = head(window, cx) + HEADING_GAP;
         let body = match mode {
-            Mode::Grid => Card::tile_height(CardGrid::layout(width).card, window, cx),
+            Mode::Grid => Card::tile_height(CardGrid::layout(width, window).card, window, cx),
             Mode::List => {
                 let lanes = lanes(width);
                 let rows = section.items.len().min(lanes * ROWS).div_ceil(lanes);
@@ -221,7 +222,7 @@ impl Shelves {
         let Some(section) = sections.get(place) else {
             return div().into_any_element();
         };
-        let layout = CardGrid::layout(width);
+        let layout = CardGrid::layout(width, window);
         let (handle, glide) = self.rails[place].clone();
         let crowded = section.items.len() > layout.columns;
         let feed = sections.clone();
@@ -269,9 +270,9 @@ impl Shelves {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&handle)
-                    .on_scroll_wheel({
+                    .on_scroll({
                         let scroll = handle.clone();
-                        move |event: &ScrollWheelEvent, window, cx| {
+                        move |event: &ScrollEvent, window, cx| {
                             ui::hold_swipe(event, &scroll, cx);
                             if !sideways(event) {
                                 return;
@@ -417,6 +418,73 @@ pub(crate) fn grid(
         .into_any_element()
 }
 
+/// Category tiles keep their height as the grid changes columns.
+pub(crate) fn category_height(cx: &App) -> Pixels {
+    let metrics = cx.theme().metrics;
+    metrics.row + metrics.pad * 4.
+}
+
+/// Displays the ordered cards of a Browse shelf or directory in a responsive grid.
+pub(crate) fn categories(id: &str, genres: &[music::Genre], width: Pixels, cx: &App) -> AnyElement {
+    let theme = *cx.theme();
+    let gap = theme.metrics.pad;
+    let columns = lanes(width);
+    let tile = (width - gap * columns.saturating_sub(1) as f32) / columns as f32;
+    let mut covers = std::collections::HashMap::new();
+    for cover in genres.iter().filter_map(|genre| genre.cover.as_deref()) {
+        *covers.entry(cover).or_insert(0) += 1;
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(gap)
+        .children(
+            genres
+                .chunks(columns)
+                .enumerate()
+                .map(|(row, genres_in_row)| {
+                    div()
+                        .flex()
+                        .gap(gap)
+                        .children(genres_in_row.iter().enumerate().map(|(column, genre)| {
+                            let mut tint = theme.primary;
+                            // Spread tints around the theme's accent while keeping titles on the neutral side.
+                            let index = row * columns + column;
+                            tint.h = (tint.h + (index % 5) as f32 * 0.13).fract();
+                            let tint = theme.accent(tint);
+                            let cover = genre.cover.clone().filter(|url| covers[url.as_str()] == 1);
+
+                            cards::genre_card(
+                                SharedString::from(format!("{id}-category-{}", genre.id)),
+                                genre,
+                            )
+                            .cover(cover)
+                            .accent()
+                            .hint()
+                            .aria_position_in_set(index + 1)
+                            .aria_size_of_set(genres.len())
+                            .art(theme.metrics.row)
+                            .art_radius(theme.radius.min(gap))
+                            .size(Text::Heading)
+                            .h(category_height(cx))
+                            .w(tile)
+                            .min_w_0()
+                            .flex_none()
+                            .px(gap * 1.5)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(linear_gradient(
+                                115.,
+                                linear_color_stop(theme.secondary.blend(tint.opacity(0.46)), 0.),
+                                linear_color_stop(theme.secondary, 0.75),
+                            ))
+                            .hover(|style| style.border_color(tint))
+                        }))
+                }),
+        )
+        .into_any_element()
+}
+
 /// How many columns a grid of genre plates `width` wide lays out.
 pub(crate) fn lanes(width: Pixels) -> usize {
     ((width / PLATE).floor().max(1.) as usize).min(LANES)
@@ -520,14 +588,8 @@ impl Rail {
         self.glide.sync(&self.scroll);
     }
 
-    /// Puts the rail back at its first card at once, for when it starts showing other cards.
-    pub(crate) fn rewind(&self) {
-        self.glide.jump(&self.scroll, Point::default());
-    }
-
     /// The rail under its heading: the title with paging arrows beside it while the cards
-    /// overflow, the kind pills when the rail has kinds to narrow by, and the cards in a
-    /// sideways scroller. `notify` repaints the page holding the rail, which the arrows
+    /// overflow, and the cards in a sideways scroller. `notify` repaints the page holding the rail, which the arrows
     /// need to refresh themselves.
     pub(crate) fn render(
         &self,
@@ -544,7 +606,6 @@ impl Rail {
             count,
             tile,
             columns,
-            tabs,
         } = spec;
         let tall = Card::tile_height(tile, window, cx);
         let inset = cx.theme().metrics.inset;
@@ -575,7 +636,6 @@ impl Rail {
                     ))
                     .children(arrows),
             )
-            .children(tabs.map(|tabs| div().px(inset).child(tabs)))
             .child(Hold::new(
                 (tag, place),
                 Axis::Horizontal,
@@ -589,7 +649,7 @@ impl Rail {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
-                    .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+                    .on_scroll(move |event: &ScrollEvent, window, cx| {
                         ui::hold_swipe(event, &scrolled, cx);
                         if !sideways(event) {
                             return;
@@ -656,7 +716,7 @@ impl Rail {
 
 /// What a rail draws: its heading and the cards behind it. `tile` is how wide one card
 /// stands and `columns` how many fit across, which is what decides whether the paging
-/// arrows show. `tabs` is the tab row, drawn between the heading and the cards.
+/// arrows show.
 pub(crate) struct RailSpec {
     pub tag: &'static str,
     pub place: usize,
@@ -664,7 +724,6 @@ pub(crate) struct RailSpec {
     pub count: usize,
     pub tile: Pixels,
     pub columns: usize,
-    pub tabs: Option<AnyElement>,
 }
 
 /// The paging arrows of a rail head, which is what tells a crowded rail from a short one.
@@ -740,7 +799,7 @@ fn slot(kind: &'static str, place: usize) -> ElementId {
 
 /// Whether a wheel event should glide a rail. Only a notched wheel moving sideways does, since a
 /// trackpad scrolls the rail itself and a vertical notch belongs to the page.
-fn sideways(event: &ScrollWheelEvent) -> bool {
+fn sideways(event: &ScrollEvent) -> bool {
     !event.delta.precise() && event.delta.pixel_delta(px(1.)).x != Pixels::ZERO
 }
 

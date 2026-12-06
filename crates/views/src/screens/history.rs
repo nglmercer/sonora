@@ -11,7 +11,7 @@ use ui::{
     TableState, runtime, table, vacant,
 };
 
-use crate::chrome::{Searchable, Toolbar, Tooled};
+use crate::chrome::{Searchable, Tool, Toolbar, Tooled};
 use crate::shared::blend::Joined;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page;
@@ -49,7 +49,6 @@ impl HistoryView {
         let width = page::bleed_width(window, cx);
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
         let table = cx.new(|cx| {
             let menu = cx.new(|_| Scrollbar::inset().watching(id));
             crate::shared::tracks::follow_downloads(cx);
@@ -63,7 +62,7 @@ impl HistoryView {
             .with_history(history.clone())
             .with_liked(Sonora::global(cx).library.clone())
             .table(cx.weak_entity());
-            TableState::new(TableDelegate::new(source, width, cx), cx).follow(scroll)
+            TableState::new(TableDelegate::new(source, width, cx), cx).follow(&scrollbar, cx)
         });
 
         let chrome = crate::chrome::Chrome::entity(cx);
@@ -194,19 +193,18 @@ impl Render for HistoryView {
             self.table.set_width(width, cx);
         }
 
-        let scroll = self.scrollbar.read(cx).scroll().clone();
         let viewport = match framed {
-            true => page::past_border(page::viewport(&scroll, inset, window, cx)),
-            false => page::viewport(&scroll, inset, window, cx),
+            true => page::past_border(page::viewport(&self.scrollbar, inset, window, cx)),
+            false => page::viewport(&self.scrollbar, inset, window, cx),
         };
         self.table
             .update(cx, |table, _| table.set_viewport(viewport));
 
         let note = self.note(cx);
         let page = Scroller::new("history-page", &self.scrollbar)
-            .bottom_inset(crate::chrome::Chrome::bottom(cx))
+            .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
             .top_inset(page::below_head(window, cx))
-            .px(crate::chrome::Chrome::margin(window, cx))
+            .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
             .pt(inset)
             .pb(inset)
             .child(div().px(inset).child(self.header(cx)))
@@ -244,7 +242,7 @@ impl Tooled for HistoryView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, _cx: &App) -> Vec<Tool> {
         Vec::new()
     }
 }

@@ -10,9 +10,9 @@ use std::time::Instant;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, DispatchPhase, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rems, Render, ScrollWheelEvent, SharedString, Size, WeakEntity,
-    Window, anchored, canvas, deferred, div, point, px, rems, size,
+    App, Context, DispatchPhase, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Rems, Render, ScrollEvent, SharedString, Size, WeakEntity, Window,
+    anchored, canvas, deferred, div, point, px, rems, size,
 };
 use input::{COVER_VIEWER_CONTEXT, ToggleFullscreen, ZoomIn, ZoomOut, ZoomReset};
 use ui::{
@@ -20,14 +20,19 @@ use ui::{
     css_ease_out, snapped,
 };
 
-use music::is_local_id;
-use state::{SessionEvent, Sonora};
+use state::{SessionEvent, Shelf, Sonora};
 
 use crate::chrome::Timeline;
 use crate::shared::hero::{COVER_FLIGHT, PageHero};
+use crate::shared::shelved::Shelved;
 
 /// How dark the window goes behind the artwork.
 const BACKDROP: f32 = 0.85;
+/// How far the backdrop softens the page under it once fully shown, kept light so the page
+/// stays recognisable through the dim.
+const BACKDROP_BLUR: Pixels = px(6.);
+/// The blur below which the backdrop skips the effect while it fades.
+const BLUR_LEAST: f32 = 0.25;
 /// The widest zoom as a multiple of the fit, enough to read a sticker or a signature on a
 /// high-resolution scan.
 const MAX_ZOOM: f32 = 4.;
@@ -46,6 +51,9 @@ const PAN_REST: f32 = 0.05;
 /// The padding and the border of the pill that holds the controls.
 const CONTROLS_PAD: Rems = rems(0.25);
 const CONTROLS_BORDER: Pixels = px(1.);
+/// The deferred layer the viewer draws on, above the sidebars' resize grips on layer 0 so they
+/// cannot be grabbed through the backdrop.
+const LAYER: usize = 1;
 
 /// A drag in progress: where the pointer grabbed the artwork and where the artwork was.
 #[derive(Clone, Copy)]
@@ -55,9 +63,8 @@ struct Drag {
 }
 
 struct Open {
-    /// The id of the page item the cover belongs to, which the viewer closes once the page shows
-    /// another.
-    owner: Option<String>,
+    /// The page item the cover belongs to, which the viewer closes once the page shows another.
+    owner: Option<Shelved>,
     title: SharedString,
     large: SharedString,
     /// Whether the page draws the cover as a circle, as an artist's portrait, so the flight
@@ -188,10 +195,9 @@ impl CoverViewer {
             // within one frame, so the page's stale check can miss it. A local item's art does
             // not depend on the account.
             if matches!(event, SessionEvent::SignedOut | SessionEvent::SignedIn)
-                && this
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| !open.owner.as_deref().is_some_and(is_local_id))
+                && this.open.as_ref().is_some_and(|open| {
+                    !open.owner.as_ref().is_some_and(|owner| owner.shelf.local())
+                })
             {
                 this.force_close(None, cx);
             }
@@ -213,17 +219,14 @@ impl CoverViewer {
     /// in from the page hero's, which is a circle when `round`.
     pub(crate) fn open(
         &mut self,
-        owner: Option<String>,
+        owner: Option<Shelved>,
         title: SharedString,
         large: String,
         round: bool,
         cx: &mut Context<Self>,
     ) {
-        let session = Sonora::global(cx).session.read(cx);
-        let client = match owner.as_deref() {
-            Some(id) if is_local_id(id) => session.local_client(),
-            _ => session.client(),
-        };
+        let shelf = owner.as_ref().map_or(Shelf::Streaming, |owner| owner.shelf);
+        let client = Sonora::global(cx).session.read(cx).client_of(shelf);
         let full = client
             .and_then(|client| client.cover_original(&large))
             .filter(|full| full != &large)
@@ -264,21 +267,22 @@ impl CoverViewer {
     /// cover `cover`, after navigation or a provider switch that signs the cover url anew.
     pub(crate) fn close_if_stale(
         &mut self,
-        owner: Option<&str>,
+        owner: Option<&Shelved>,
         cover: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let stale = self.open.as_ref().is_some_and(|open| {
-            open.owner.as_deref() != owner || Some(open.large.as_ref()) != cover
-        });
+        let stale = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.owner.as_ref() != owner || Some(open.large.as_ref()) != cover);
         if stale {
             self.force_close(Some(window), cx);
         }
     }
 
     /// Drops the viewer at once, without flying the cover back, for a page whose item changed
-    /// under it. Focus goes back where it was when a `window` is at hand.
+    /// under it. Focus goes back where it was after this frame when a `window` is at hand.
     pub(crate) fn force_close(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.open.is_none() {
             return;
@@ -286,7 +290,7 @@ impl CoverViewer {
         self.open = None;
         self.grab = false;
         if let (Some(window), Some(focus)) = (window, self.restore.take()) {
-            window.focus(&focus, cx);
+            ui::focus_after_frame(&focus, window, cx);
         }
         self.restore = None;
         cx.notify();
@@ -344,7 +348,7 @@ impl CoverViewer {
     }
 
     /// Turns wheel travel over the stage into zoom steps about the pointer.
-    fn wheel(&mut self, event: &ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut().filter(|open| !open.closing) else {
             return;
         };
@@ -409,7 +413,7 @@ impl CoverViewer {
                     }
                 });
                 let wheeled = viewer;
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         cx.stop_propagation();
                         wheeled
@@ -428,7 +432,7 @@ impl Render for CoverViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.grab {
             self.restore = window.focused(cx);
-            window.focus(&self.focus, cx);
+            ui::focus_after_frame(&self.focus, window, cx);
             self.grab = false;
         }
         let Some(closing) = self.open.as_ref().map(|open| open.closing) else {
@@ -498,6 +502,9 @@ impl Render for CoverViewer {
                 .follow(f32::from(open.pan.y), Springs::RESIZE, PAN_REST, window, cx)),
         );
         let side = stage.fit * drawn;
+        // Keep the larger decode while the spring zooms out. Round up to the next doubling
+        // so the cache can reuse it across frames.
+        let sample = stage.fit * sampled_zoom(drawn.max(zoom));
         let origin = stage.center + pan - point(side / 2., side / 2.);
         let page = match open.round {
             true => theme.metrics.cover / 2.,
@@ -515,14 +522,14 @@ impl Render for CoverViewer {
         let full = open.full.clone();
         let large_in = fade_in(
             &mut open.large_at,
-            Artwork::decoded(&large, side, window, cx),
+            Artwork::decoded(&large, sample, window, cx),
             window,
             cx,
         );
         let full_in = full.as_ref().map_or(0., |full| {
             fade_in(
                 &mut open.full_at,
-                Artwork::decoded(full, side, window, cx),
+                Artwork::decoded(full, sample, window, cx),
                 window,
                 cx,
             )
@@ -531,6 +538,7 @@ impl Render for CoverViewer {
             div().absolute().top_0().left_0().opacity(opacity).child(
                 Artwork::new(Some(url))
                     .size(side)
+                    .sampled_at(sample)
                     .contain()
                     .corner_radius(radius)
                     .overlay(),
@@ -641,24 +649,22 @@ impl Render for CoverViewer {
             .w(viewport.width)
             .h(viewport.height)
             .child(match closing {
-                false => Shield::new("cover-viewer-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.background.opacity(BACKDROP * shown))
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                true => div()
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.background.opacity(BACKDROP * shown))
-                    .into_any_element(),
+                false => veil(
+                    Shield::new("cover-viewer-backdrop"),
+                    theme.background,
+                    shown,
+                    cx,
+                )
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close(window, cx);
+                    }),
+                )
+                .into_any_element(),
+                true => veil(div(), theme.background, shown, cx).into_any_element(),
             })
             .child(
                 div()
@@ -699,9 +705,33 @@ impl Render for CoverViewer {
             }))
             // The fullscreen player would open under the viewer, so its key does nothing here.
             .on_action(|_: &ToggleFullscreen, _, cx| cx.stop_propagation())
-            .child(deferred(anchored().position(Point::default()).child(frame)))
+            .child(
+                deferred(anchored().position(Point::default()).child(frame)).with_priority(LAYER),
+            )
             .into_any_element()
     }
+}
+
+/// Dims and lightly blurs the window under the viewer, both scaled by how far it has faded in
+/// as `shown`. The blur stays off when the blur setting is.
+fn veil<E: Styled + FluentBuilder>(element: E, background: Hsla, shown: f32, cx: &App) -> E {
+    let blur = f32::from(BACKDROP_BLUR) * shown;
+    element
+        .absolute()
+        .inset_0()
+        .bg(background.opacity(BACKDROP * shown))
+        .when(blur > BLUR_LEAST && ui::blurring(cx), |this| {
+            this.backdrop_blur(px(blur))
+        })
+}
+
+/// The zoom the sharper copies decode for at `zoom`: the next doubling of the fit at or above it,
+/// so a zoom decodes the cover at most once per doubling and never past `MAX_ZOOM`.
+fn sampled_zoom(zoom: f32) -> f32 {
+    (zoom.max(1.).log2() - ZOOM_REST)
+        .ceil()
+        .exp2()
+        .min(MAX_ZOOM)
 }
 
 /// How far a sharper copy of the cover has faded in: nothing until `ready` first holds, then

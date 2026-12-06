@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, Task};
-use music::{GenreItem, GenreSection, HomeFeed, MusicApi, Track};
+use music::{GenreItem, GenreSection, HomeFeed, ItemId, MusicApi, Track, TrackId};
 
 use crate::{Io, Library, LibraryPart, LibraryState, Network, Session, SessionEvent, Shelf, join};
 
@@ -134,21 +134,11 @@ impl Home {
     }
 
     fn client(&self, cx: &App) -> Option<Arc<dyn MusicApi>> {
-        let session = self.session.read(cx);
-        if session.guest() && session.local_client().is_some() {
-            session.local_client()
-        } else {
-            session.client()
-        }
+        self.session.read(cx).browsing_client()
     }
 
     fn shelf(&self, cx: &App) -> Shelf {
-        let session = self.session.read(cx);
-        if session.guest() {
-            Shelf::Local
-        } else {
-            Shelf::Streaming
-        }
+        self.session.read(cx).primary_shelf()
     }
 
     pub fn is_local(&self, cx: &App) -> bool {
@@ -175,12 +165,14 @@ impl Home {
         cx.notify();
     }
 
-    /// Fetches the feed again from the provider and refreshes the library shelf it mixes Quick
-    /// picks from. The page shows its loading shelves until the new feed lands.
+    /// Fetches the feed again and refreshes the library it mixes Quick picks from. Local folders
+    /// are rescanned first, so files added outside Sonora appear too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let shelf = self.shelf(cx);
-        self.library
-            .update(cx, |library, cx| library.refresh(shelf, cx));
+        self.library.update(cx, |library, cx| match shelf.local() {
+            true => library.reload(shelf, cx),
+            false => library.refresh(shelf, cx),
+        });
         self.reload(cx);
     }
 
@@ -294,11 +286,11 @@ impl Home {
     /// not among them already, up to `PICKS_LIMIT`.
     fn merge(&mut self) {
         let mut quick_picks = self.recent.as_ref().clone();
-        let played: HashSet<&str> = self
+        let played: HashSet<&TrackId> = self
             .recent
             .iter()
             .filter_map(|item| match item {
-                GenreItem::Track(track) => track.id.as_deref(),
+                GenreItem::Track(track) => track.id.as_ref(),
                 _ => None,
             })
             .collect();
@@ -306,7 +298,7 @@ impl Home {
         let picks: Vec<GenreItem> = self
             .picks
             .iter()
-            .filter(|track| track.id.as_deref().is_none_or(|id| !played.contains(id)))
+            .filter(|track| track.id.as_ref().is_none_or(|id| !played.contains(id)))
             .take(room)
             .cloned()
             .map(GenreItem::Track)
@@ -491,7 +483,13 @@ fn artist_key(track: &Track) -> &str {
     track
         .artist_refs
         .first()
-        .map(|artist| artist.id.as_deref().unwrap_or(&artist.name))
+        .map(|artist| {
+            artist
+                .id
+                .as_ref()
+                .map(ItemId::as_str)
+                .unwrap_or(&artist.name)
+        })
         .unwrap_or(&track.artists)
 }
 
@@ -500,21 +498,21 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    use music::{ArtistRef, Track};
+    use music::{ArtistRef, ItemId, Track, TrackId};
 
     use super::{GROUP_SIZE, LIMIT, mixed_tracks};
 
     fn track(index: usize, artist: usize, playable: bool) -> Track {
         Track {
-            id: Some(format!("track-{index}")),
+            id: Some(TrackId::from(format!("track-{index}"))),
             name: format!("Track {index}"),
             playable,
-            artists: format!("Artist {artist}"),
-            artist_refs: vec![ArtistRef {
+            artists: format!("Artist {artist}").into(),
+            artist_refs: std::sync::Arc::from([ArtistRef {
                 name: format!("Artist {artist}"),
-                id: Some(format!("artist-{artist}")),
+                id: Some(ItemId::provider(format!("artist-{artist}"))),
                 channel: false,
-            }],
+            }]),
             duration: Duration::from_secs(180),
             ..Default::default()
         }
@@ -538,11 +536,7 @@ mod tests {
         assert_eq!(ids.len(), LIMIT);
         for index in 0..GROUP_SIZE {
             let expected = format!("track-{index}");
-            assert!(
-                first
-                    .iter()
-                    .any(|track| track.id.as_deref() == Some(expected.as_str()))
-            );
+            assert!(first.iter().any(|track| track.has_id(&expected)));
         }
     }
 

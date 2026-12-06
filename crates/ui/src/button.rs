@@ -15,7 +15,7 @@ use crate::metrics::{Text, text_width};
 use crate::motion::{Glow, PRESS_SCALE, Springs, Sprung, glow_fill, pressing, solid_fill};
 use crate::panel::Side;
 use crate::theme::ActiveTheme as _;
-use crate::tooltip::{Perch, Tipped as _};
+use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
 const FADED: f32 = 0.55;
 /// How much of a white tint a frosted ghost or outline button shows when hovered
@@ -99,7 +99,12 @@ pub struct Button {
     icon: Option<SharedString>,
     /// A small element drawn after the icon and before the label, as a picker's curve sketch.
     leading: Option<AnyElement>,
+    /// A small element drawn right after the label, as an info hint about the row.
+    beside: Option<AnyElement>,
     detail: Option<SharedString>,
+    /// A small element drawn where the muted detail goes, as the marks of the services a row
+    /// stands for.
+    aside: Option<AnyElement>,
     trailing: Option<SharedString>,
     variant: Variant,
     small: bool,
@@ -120,11 +125,11 @@ pub struct Button {
     backgroundless: bool,
     hoverless: bool,
     frosted: bool,
-    /// Whether the button keeps its size when pressed.
-    steady: bool,
     turn: f32,
     /// Whether a swapped icon fades into the one it replaces in place, with no pop.
     blend: bool,
+    /// Whether a new icon takes the old one's place at once, with no swap at all.
+    snap: bool,
     /// The side the icon leaves towards on a click, for a button whose icon rides a belt.
     belt: Option<Side>,
     hovered: Option<StyleRefinement>,
@@ -151,7 +156,9 @@ impl Button {
             name: None,
             icon: None,
             leading: None,
+            beside: None,
             detail: None,
+            aside: None,
             trailing: None,
             variant: Variant::Ghost,
             small: false,
@@ -166,9 +173,9 @@ impl Button {
             backgroundless: false,
             hoverless: false,
             frosted: false,
-            steady: false,
             turn: 0.,
             blend: false,
+            snap: false,
             belt: None,
             hovered: None,
             fill: None,
@@ -231,10 +238,25 @@ impl Button {
         self
     }
 
+    /// An element shown right after the label, such as a `Hint` that explains the row. It is
+    /// drawn as its own node, so the caller names it for screen readers itself.
+    pub fn beside(mut self, beside: impl IntoElement) -> Self {
+        self.beside = Some(beside.into_any_element());
+        self
+    }
+
     /// A current value shown muted after the label and before the trailing icon, the way a row
     /// that opens a page of its own says what is chosen there.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// An element shown after the label and before the trailing icon, where `detail` would
+    /// stand. It is drawn only, so a caller whose element means something says so to screen
+    /// readers with `aria_description`.
+    pub fn aside(mut self, aside: impl IntoElement) -> Self {
+        self.aside = Some(aside.into_any_element());
         self
     }
 
@@ -368,13 +390,6 @@ impl Button {
         self
     }
 
-    /// Keeps the button at its size when pressed, for a trigger whose menu opens on the press
-    /// and would otherwise rise over a button still springing back.
-    pub fn steady(mut self) -> Self {
-        self.steady = true;
-        self
-    }
-
     /// Blurs whatever the hover and press fills float over. Only for buttons
     /// that sit on real content, like the fullscreen transport over the ambient
     /// background. Anywhere else the backdrop is flat paint and the blur buys
@@ -389,6 +404,13 @@ impl Button {
     /// usual pop would show one icon shrinking inside the other.
     pub fn blending(mut self) -> Self {
         self.blend = true;
+        self
+    }
+
+    /// Swaps icons at once, for an icon that follows a value as it slides, where a swap on
+    /// every step would keep the icon pulsing.
+    pub fn snapping(mut self) -> Self {
+        self.snap = true;
         self
     }
 
@@ -476,7 +498,9 @@ impl RenderOnce for Button {
             name,
             icon,
             leading,
+            beside,
             detail,
+            aside,
             trailing,
             variant,
             small,
@@ -491,9 +515,9 @@ impl RenderOnce for Button {
             backgroundless,
             hoverless,
             frosted,
-            steady,
             turn,
             blend,
+            snap,
             belt,
             hovered,
             fill,
@@ -504,6 +528,8 @@ impl RenderOnce for Button {
             on_click,
             on_hover,
         } = self;
+        // a button with a tooltip of its own keeps a cut-short label from raising a second one
+        let tipped = tooltip.is_some();
 
         let shape = window.use_keyed_state(
             ElementId::NamedChild(Arc::new(id.clone()), "shape".into()),
@@ -529,7 +555,9 @@ impl RenderOnce for Button {
         let fits = label.is_some()
             && reserve.is_empty()
             && leading.is_none()
+            && beside.is_none()
             && detail.is_none()
+            && aside.is_none()
             && sized_by_content(base.style());
 
         let theme = cx.theme();
@@ -711,9 +739,10 @@ impl RenderOnce for Button {
                 let at = width.follow(target, Springs::RESIZE, RESIZE_REST, window, cx);
                 ((at - target).abs() > RESIZE_REST).then(|| px(at))
             });
-            // A new icon grows in from small while the one it replaces shrinks away over it.
+            // A new icon grows in from small while the one it replaces shrinks away over it,
+            // unless the button snaps to it.
             if shape.icon != icon {
-                if let (Some(old), Some(_)) = (shape.icon.clone(), icon.as_ref()) {
+                if !snap && let (Some(old), Some(_)) = (shape.icon.clone(), icon.as_ref()) {
                     shape.pop.jump(0.);
                     shape.leaving = Some((old, Sprung::at(1.)));
                 }
@@ -807,9 +836,10 @@ impl RenderOnce for Button {
             })
             .rounded(radius)
             // Mid-resize the box is narrower or wider than what it holds, so the content keeps
-            // its own width from the leading edge and the box clips it as it grows. It leaves the
-            // pixel grid while it springs, so its edge glides instead of stepping a pixel at a
-            // time, and only its width keeps a fraction.
+            // its own width from the leading edge and the box clips it as it grows, all but a
+            // trailing icon, which rides the trailing edge so it stays put beside a button
+            // pinned there. It leaves the pixel grid while it springs, so its edge glides instead
+            // of stepping a pixel at a time, and only its width keeps a fraction.
             .when_some(resizing, |this, width| {
                 this.w(width)
                     .h(window.pixel_snap(height))
@@ -943,14 +973,46 @@ impl RenderOnce for Button {
                         ),
                     )
                 }
-                None => this.child(
-                    div()
+                // Mid-resize a trailing icon holds to the trailing edge, so the label takes what
+                // room is left before it and is cut there without an ellipsis, which would flicker
+                // as the room grows. The label leaves the pixel grid the box leaves only across:
+                // text off it both ways is drawn unhinted on a fractional baseline and would drop
+                // as the box starts to move and jump back as it lands.
+                None => {
+                    let grows = trailing.is_some() || detail.is_some() || aside.is_some();
+                    let text = div()
                         .min_w_0()
-                        .truncate()
-                        .when(trailing.is_some() || detail.is_some(), |this| this.flex_1())
-                        .when(resizing.is_some(), |this| this.flex_none())
-                        .child(label),
-                ),
+                        .when_else(
+                            resizing.is_some(),
+                            |this| {
+                                this.overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .pixel_snap(true)
+                                    .pixel_snap_x(false)
+                            },
+                            |this| this.truncate(),
+                        )
+                        .when(grows && beside.is_none(), |this| this.flex_1())
+                        .when(resizing.is_some() && trailing.is_none(), |this| {
+                            this.flex_none()
+                        })
+                        .child(ClippedText::new("label", label).quiet(tipped));
+                    // The label and what stands beside it share the label's room, so the
+                    // element follows the text and the text gives way first when room runs out.
+                    match beside {
+                        Some(beside) => this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .when(grows, |this| this.flex_1())
+                                .child(text)
+                                .child(div().flex_none().flex().items_center().child(beside)),
+                        ),
+                        None => this.child(text),
+                    }
+                }
             })
             .when_some(detail, |this, detail| {
                 this.child(
@@ -960,8 +1022,11 @@ impl RenderOnce for Button {
                         .truncate()
                         .text_size(theme.text(Text::Label))
                         .text_color(theme.muted_foreground)
-                        .child(detail),
+                        .child(ClippedText::new("detail", detail).quiet(tipped)),
                 )
+            })
+            .when_some(aside, |this, aside| {
+                this.child(div().flex_none().flex().items_center().child(aside))
             })
             .when_some(trailing, |this, path| {
                 this.child(
@@ -1028,7 +1093,7 @@ impl RenderOnce for Button {
                 })
             });
 
-        let mut button = match interactive && !steady {
+        let mut button = match interactive {
             true => pressing(button, &id, PRESS_SCALE, window, cx),
             false => button,
         };

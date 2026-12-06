@@ -7,9 +7,14 @@ use gpui::{
 };
 
 use crate::metrics::snapped;
+use crate::scrollbar;
 
 const GRIP: Pixels = px(12.);
-const GRIP_INSET: Pixels = px(-6.);
+/// The breadth of a grip that clears a scrollbar, which starts where the scrollbar's hit area
+/// ends so the two never overlap.
+const CLEAR_GRIP: Pixels = px(8.);
+/// The width of the panel's edge border, which absolute children are placed inside of.
+const BORDER: Pixels = px(1.);
 const GRIP_PRIORITY: usize = 0;
 
 type Resize = Box<dyn Fn(&Pixels, &mut Window, &mut App) + 'static>;
@@ -18,6 +23,16 @@ type Resize = Box<dyn Fn(&Pixels, &mut Window, &mut App) + 'static>;
 pub enum Side {
     Left,
     Right,
+}
+
+/// Which scrollbar along the panel's edge the resize grip keeps clear of.
+#[derive(Clone, Copy, PartialEq)]
+enum Clearance {
+    None,
+    /// The panel's own scrollbar, so the grip lies past the edge.
+    Own,
+    /// The scrollbar of whatever lies beside the panel, so the grip lies inside the edge.
+    Neighbour,
 }
 
 struct Grab {
@@ -36,6 +51,7 @@ pub struct Panel {
     max: Pixels,
     reach: Option<Pixels>,
     fill: bool,
+    clearance: Clearance,
     /// How far above the panel's foot the resize grip ends.
     grip_bottom: Pixels,
     resize: Option<Resize>,
@@ -55,6 +71,7 @@ impl Panel {
             max: Pixels::MAX,
             reach: None,
             fill: false,
+            clearance: Clearance::None,
             grip_bottom: Pixels::ZERO,
             resize: None,
             children: Vec::new(),
@@ -74,6 +91,23 @@ impl Panel {
 
     pub fn fill(mut self, fill: bool) -> Self {
         self.fill = fill;
+        self
+    }
+
+    /// Keeps the resize grip entirely past the panel's edge while `clears` is true, so it never
+    /// covers a scrollbar along that edge.
+    pub fn clears_scrollbar(mut self, clears: bool) -> Self {
+        self.clearance = match clears {
+            true => Clearance::Own,
+            false => Clearance::None,
+        };
+        self
+    }
+
+    /// Keeps the resize grip entirely inside the panel's edge, so it never covers a scrollbar
+    /// that whatever lies beside the panel draws along that edge.
+    pub fn clears_neighbour_scrollbar(mut self) -> Self {
+        self.clearance = Clearance::Neighbour;
         self
     }
 
@@ -121,6 +155,7 @@ impl RenderOnce for Panel {
             max,
             reach,
             fill,
+            clearance,
             grip_bottom,
             resize,
             children,
@@ -128,7 +163,16 @@ impl RenderOnce for Panel {
         let overrides = std::mem::take(base.style());
         let width = width.clamp(min, max);
         let handle = (!fill).then_some(resize).flatten().map(|resize| {
-            grip(key, side, width, min, reach.unwrap_or(max), resize).bottom(grip_bottom)
+            grip(
+                key,
+                side,
+                width,
+                min,
+                reach.unwrap_or(max),
+                clearance,
+                resize,
+            )
+            .bottom(grip_bottom)
         });
         let handle = handle.map(|handle| deferred(handle).with_priority(GRIP_PRIORITY));
 
@@ -157,20 +201,27 @@ fn grip(
     width: Pixels,
     min: Pixels,
     max: Pixels,
+    clearance: Clearance,
     resize: Resize,
 ) -> Stateful<Div> {
     let dragged = key.clone();
+    // `outer` is how far inside the panel's edge the grip's outward side lies.
+    let (outer, breadth) = match clearance {
+        Clearance::None => (-GRIP / 2., GRIP),
+        Clearance::Own => (-(scrollbar::REACH + CLEAR_GRIP), CLEAR_GRIP),
+        Clearance::Neighbour => (scrollbar::REACH - BORDER, CLEAR_GRIP),
+    };
 
     div()
         .id("panel-grip")
         .occlude()
         .absolute()
         .top_0()
-        .w(GRIP)
+        .w(breadth)
         .cursor_col_resize()
         .map(|handle| match side {
-            Side::Left => handle.right(GRIP_INSET),
-            Side::Right => handle.left(GRIP_INSET),
+            Side::Left => handle.right(outer),
+            Side::Right => handle.left(outer),
         })
         .on_drag_move(move |event: &DragMoveEvent<Grab>, window, cx| {
             let grab = event.drag(cx);

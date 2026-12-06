@@ -43,6 +43,7 @@ unit-percent = { $value }%
 unit-db = { $value } dB
 unit-hz = { $value } Hz
 unit-khz = { $value } kHz
+unit-bpm = { $value } BPM
 unit-kbps = { $value } kbps
 unit-gb = { $value } GB
 unit-mb = { $value } MB
@@ -54,21 +55,24 @@ runtime-hours = { $hours }시간 { $minutes }분
 
 # navigation
 nav-history = 재생 기록
+nav-releases = 최신 발매작
 nav-home = 홈
 nav-search = 검색
 nav-library = 내 라이브러리
 sidebar-library = 라이브러리
 nav-settings = 설정
 account-manage = 계정 관리
+account-label-numbered = { $label } ({$number })
 nav-songs = 곡
 nav-albums = 앨범
 nav-playlists = 플레이리스트
 nav-artists = 아티스트
+nav-radio = 라디오
 nav-local = 로컬 음악
 nav-back = 뒤로
 nav-forward = 앞으로
 nav-trail = 탐색 기록
-nav-sidebar = 사이드바 전환
+nav-sidebar = 사이드바 표시/숨기기
 nav-sidebar-right = 가사 및 재생 목록 표시/숨기기
 nav-pinned = 고정됨
 nav-unpin = 고정 해제
@@ -96,12 +100,14 @@ library-local-unconfigured = 로컬 라이브러리 구성
 app-refresh = 새로고침
 app-dev-badge = 개발
 app-dev-build = 개발 빌드
+app-dev-build-branch = { $branch }의 개발 빌드
 downloads-active = 다운로드 중
 downloads-left = { $count ->
     [one] { $count }곡 남음
    *[other] { $count }곡 남음
 }
 downloads-eta = 약 { $minutes }분 남음
+downloads-paused = 서비스에서 일시정지됨, { $seconds }초 후 다시 시작
 downloads-cancel = 다운로드 취소
 downloads-cancel-all = 모든 다운로드 취소
 app-sign-out = 로그아웃
@@ -133,6 +139,7 @@ column-album = 앨범
 column-genre = 장르
 column-date-added = 추가된 날짜
 column-date-liked = 즐겨찾기한 날짜
+column-random = 무작위
 column-added-by = 추가한 사용자
 column-modified = 수정일
 column-length = 길이
@@ -146,6 +153,9 @@ column-tracks = 트랙
 filter-history = 재생 기록 필터링
 history-empty = 재생한 트랙이 여기에 표시됩니다.
 history-not-loaded = 재생 기록을 불러올 수 없습니다.
+filter-stations = 라디오 방송국 필터링
+stations-empty = 스트림 주소를 입력해 방송국을 추가하거나 방송국 플레이리스트를 가져오세요.
+stations-not-loaded = 라디오 방송국을 불러올 수 없습니다.
 history-clear = 기록 지우기
 history-clear-title = 재생 기록 지우기
 history-clear-confirm = 이 기기에서 모든 재생 기록이 삭제됩니다. 이 작업은 되돌릴 수 없습니다.
@@ -164,7 +174,7 @@ filter-streaming-only = 스트리밍만
 
 # view
 view-list = 목록
-view-cards = 그리드
+view-cards = 바둑판식
 
 # toolbar
 tool-sort = 정렬
@@ -182,6 +192,7 @@ kind-song = 곡
 kind-artist = 아티스트
 kind-album = 앨범
 kind-playlist = 플레이리스트
+kind-station = 라디오 방송국
 
 # song languages
 language-ar = 아랍어
@@ -206,10 +217,20 @@ count-songs =
         [one] { $count }곡
        *[other] { $count }곡
     }
+count-releases =
+    { $count ->
+        [one] 발매작 { $count }개
+       *[other] 발매작 { $count }개
+    }
 count-tracks =
     { $count ->
         [one] { $count }트랙
        *[other] { $count }트랙
+    }
+count-stations =
+    { $count ->
+        [one] 방송국 { $count }개
+       *[other] 방송국 { $count }개
     }
 
 # dates
@@ -218,8 +239,9 @@ date-minute-ago = 1분 전
 date-minutes-ago = { $count }분 전
 date-today = 오늘 { $time }
 date-yesterday = 어제 { $time }
-date-time = { $date }, { $time }
-date-full = { $year }년 { $month } { $day }일
+date-time = { $date }, {$time }
+date-month-year = { $year }년 { $month }
+date-full = { $year }년 { $month } {$day }일
 month-1 = 1월
 month-2 = 2월
 month-3 = 3월
@@ -242,3 +264,4 @@ nav-return-top = 맨 위로 돌아가기
 
 # power
 wake-reason = 음악 재생 중
+autostart-reason = 로그인할 때 Sonora 열기

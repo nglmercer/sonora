@@ -1,17 +1,18 @@
 //! Soloist, Spotify's own headless player, as app state: whether it plays, and the setup that
 //! turns it on.
 //!
-//! Spotify plays through librespot unless the listener sets Soloist up, which nothing does for
-//! them. The setup is a dialog of three steps that this entity walks through in order: consent
-//! to downloading the program from Spotify, the listener's API key, and pairing the program with
-//! the account from one of Spotify's apps. Once all three are done the playback engine is rebuilt
-//! on Soloist, and removing the setup rebuilds it on librespot. `music::soloist` does the work,
-//! and this only keeps track of where it stands.
+//! Spotify uses the built-in player until the listener sets Soloist up. The setup walks
+//! through three steps in order: consent to downloading the program from Spotify, the
+//! listener's API key, and pairing the program with the account. Pairing signs the program in
+//! with Sonora's own sign-in, and only when that fails does it wait to be picked in one of
+//! Spotify's apps. Once all three are done the playback engine is rebuilt on Soloist. The
+//! `soloist` crate runs the pairing, and this entity keeps track of where it stands.
 
 use std::time::Duration;
 
 use gpui::{App, Context, Entity, EventEmitter, Task};
-use music::soloist::{self, Build, Trouble};
+use soloist::{self, Build, Trouble};
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::{Io, Outcome, Session, SessionEvent, SessionState, Toasts};
@@ -29,7 +30,8 @@ pub enum SoloistStep {
     Fetching,
     /// Taking the API key.
     Key,
-    /// The program is on the account's device list, waiting to be picked in a Spotify app.
+    /// The program is being signed in with Sonora's own sign-in, or, when [`Soloist::manual`]
+    /// says so, waits on the account's device list to be picked in a Spotify app.
     Pairing,
 }
 
@@ -38,7 +40,7 @@ pub enum SoloistStep {
 pub enum SoloistState {
     /// Reading the disk, which is only a moment after sign-in.
     Looking,
-    /// Not set up. Spotify plays through librespot.
+    /// Not set up. Spotify plays through Sonora's own engine.
     Off,
     /// The setup dialog is open on this step.
     Setup(SoloistStep),
@@ -76,14 +78,14 @@ pub struct Soloist {
     session: Entity<Session>,
     io: Io,
     task: Option<Task<()>>,
-    /// The pairing under way. Dropping its task would leave the program listed on the account
-    /// and holding its data folder, so a cancelled pairing is aborted through this.
-    pairing: Option<AbortHandle>,
     /// The port the pairing program listens on, once pairing has waited `BLOCKED_AFTER`. A
     /// firewall that keeps the Spotify app off it is the usual reason nobody picks the device.
     blocked: Option<u16>,
     /// Waits for that port and that long.
     hint: Option<Task<()>>,
+    /// Whether pairing could not sign the program in with Sonora's own sign-in and waits for
+    /// a Spotify app to pick it.
+    manual: bool,
     /// The download the listener asked for, kept apart from `task` so closing the dialog or
     /// looking at the disk again does not lose what it brings.
     download: Option<Task<()>>,
@@ -97,10 +99,25 @@ pub struct Soloist {
 
 impl EventEmitter<SoloistSwitched> for Soloist {}
 
+/// Cancels the Tokio pairing operation when its UI task is dropped.
+struct CancelPairing(AbortHandle);
+
+impl Drop for CancelPairing {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Soloist {
     pub fn new(session: Entity<Session>, io: Io, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&session, |this, session, event, cx| match event {
-            SessionEvent::SignedIn if session.read(cx).offers_soloist() => this.look(cx),
+            SessionEvent::SignedIn if session.read(cx).offers_soloist() => {
+                this.in_use = session
+                    .read(cx)
+                    .soloist_account()
+                    .is_some_and(soloist::ready_for);
+                this.look(cx);
+            }
             SessionEvent::SignedOut => this.close(cx),
             _ => {}
         })
@@ -110,13 +127,13 @@ impl Soloist {
             state: SoloistState::Off,
             problem: None,
             build: None,
-            in_use: soloist::ready(),
+            in_use: false,
             session,
             io,
             task: None,
-            pairing: None,
             blocked: None,
             hint: None,
+            manual: false,
             download: None,
             denied: false,
             asked: false,
@@ -148,6 +165,12 @@ impl Soloist {
     /// waited long enough for that to be worth saying.
     pub fn blocked_port(&self) -> Option<u16> {
         self.blocked
+    }
+
+    /// Whether pairing waits for the device to be picked in a Spotify app, because it could not
+    /// sign the program in with Sonora's own sign-in.
+    pub fn manual(&self) -> bool {
+        self.manual
     }
 
     /// Whether the setup dialog came up by itself, for an account Spotify denies audio keys.
@@ -198,8 +221,8 @@ impl Soloist {
         }));
     }
 
-    /// Spotify denied the account an audio key, so nothing plays through librespot. The setup
-    /// is offered for it, once a run.
+    /// Spotify denied the account an audio key, so nothing plays through Sonora's own engine. The
+    /// setup is offered for it, once a run.
     pub(crate) fn refused(&mut self, cx: &mut Context<Self>) {
         self.denied = true;
         self.offer(cx);
@@ -301,7 +324,7 @@ impl Soloist {
     }
 
     /// Takes the API key and starts pairing. The key is only stored once Spotify has taken it,
-    /// which it does when the listener picks the device.
+    /// which it does when the program signs in.
     pub fn submit(&mut self, key: String, cx: &mut Context<Self>) {
         if self.state != SoloistState::Setup(SoloistStep::Key) || key.trim().is_empty() {
             return;
@@ -314,12 +337,32 @@ impl Soloist {
             SessionState::SignedIn(profile) => Some(profile.id.clone()),
             _ => None,
         };
-        let (listening, port) = tokio::sync::oneshot::channel();
-        let pairing = self.io.spawn(soloist::pair(key, account, listening));
-        self.pairing = Some(pairing.abort_handle());
-        self.blocked = None;
+        let signer = self
+            .session
+            .read(cx)
+            .client()
+            .map(|client| -> soloist::Signer {
+                Box::new(move |pairing| {
+                    Box::pin(async move { client.pairing_code(&pairing).await })
+                })
+            });
+        let (listening, port) = oneshot::channel();
+        let (manual, waiting) = oneshot::channel();
+        let pairing = self
+            .io
+            .spawn(soloist::pair(key, account, signer, listening, manual));
+        let cancel = CancelPairing(pairing.abort_handle());
         self.hint = Some(cx.spawn(async move |this, cx| {
-            let Ok(port) = port.await else {
+            let (Ok(port), Ok(())) = (port.await, waiting.await) else {
+                return;
+            };
+            let shown = this.update(cx, |this, cx| {
+                let pairing = this.state == SoloistState::Setup(SoloistStep::Pairing);
+                this.manual = pairing;
+                cx.notify();
+                pairing
+            });
+            let Ok(true) = shown else {
                 return;
             };
             cx.background_executor().timer(BLOCKED_AFTER).await;
@@ -332,14 +375,16 @@ impl Soloist {
             .ok();
         }));
         self.task = Some(cx.spawn(async move |this, cx| {
+            let _cancel = cancel;
             let paired = pairing.await;
+            let paired = paired.unwrap_or_else(|error| Err(Trouble::Failed(error.to_string())));
             this.update(cx, |this, cx| {
                 this.task = None;
-                this.pairing = None;
                 this.hint = None;
                 this.blocked = None;
+                this.manual = false;
                 match paired {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         // A pairing that replaces one already in use changes nothing `settle`
                         // can see, and the engine still has to start over on the new sign-in.
                         if !this.settle(cx) {
@@ -347,7 +392,7 @@ impl Soloist {
                         }
                         Toasts::show(Outcome::Done, "toast-soloist-ready", cx);
                     }
-                    Ok(Err(trouble)) => {
+                    Err(trouble) => {
                         log::warn!("soloist: pairing failed: {trouble:?}");
                         this.problem = Some(match trouble {
                             Trouble::Key => SoloistProblem::Key,
@@ -358,8 +403,6 @@ impl Soloist {
                         this.state = SoloistState::Setup(SoloistStep::Key);
                         cx.notify();
                     }
-                    // aborted by `close`, which has settled the state already
-                    Err(_) => {}
                 }
             })
             .ok();
@@ -385,7 +428,7 @@ impl Soloist {
         self.settle(cx);
     }
 
-    /// Removes the setup and the program, which puts Spotify back on librespot. Soloist is
+    /// Removes the setup and the program, which restores the built-in player. Soloist is
     /// switched off and its program stopped first, since a running program holds its own files.
     /// A removal that fails leaves whatever is still on disk, with Remove still on offer.
     pub fn remove(&mut self, cx: &mut Context<Self>) {
@@ -457,12 +500,13 @@ impl Soloist {
         }));
     }
 
-    /// Fetches the current build over one close to its end, without asking. The engine in use
-    /// keeps the build it started and the next one starts the new.
+    /// Fetches the current build over one close to its end, without asking, unless it is the
+    /// version Soloist went back from. The engine in use keeps the build it started and the next
+    /// one starts the new.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let io = self.io.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let fetched = io.spawn(soloist::fetch()).await;
+            let fetched = io.spawn(soloist::refresh()).await;
             this.update(cx, |this, cx| {
                 this.task = None;
                 match fetched {
@@ -479,19 +523,24 @@ impl Soloist {
     }
 
     fn stop_pairing(&mut self) {
-        self.hint = None;
-        self.blocked = None;
-        if let Some(pairing) = self.pairing.take() {
-            pairing.abort();
+        if self.state == SoloistState::Setup(SoloistStep::Pairing) {
             self.task = None;
+            self.hint = None;
+            self.blocked = None;
+            self.manual = false;
         }
     }
 
     /// Takes the state from what is on disk and tells the engine when Soloist started or
     /// stopped being what plays. Answers whether it told the engine.
     fn settle(&mut self, cx: &mut Context<Self>) -> bool {
-        let ready = soloist::ready();
-        self.state = match (&self.build, soloist::set_up()) {
+        let paired = self
+            .session
+            .read(cx)
+            .soloist_account()
+            .is_some_and(soloist::set_up_for);
+        let ready = paired && soloist::enabled();
+        self.state = match (&self.build, paired) {
             (Some(build), true) => SoloistState::Ready(build.clone()),
             _ => SoloistState::Off,
         };

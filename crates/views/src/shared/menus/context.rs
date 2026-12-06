@@ -3,21 +3,25 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{App, ClickEvent, ClipboardItem, Entity, Pixels, SharedString, Window, div, px};
 use i18n::t;
-use music::{Album, GenreItem, MediaKind, Playlist, SavedArtist, Track};
+use music::features::{PlaylistVisibility, Radio, ServerShares, SmartPlaylists};
+use music::{
+    Album, GenreItem, ItemId, MediaKind, Playlist, RadioSeed, SavedArtist, Track, TrackId,
+};
 use router::{Destination, navigate};
 use state::{
     Addition, Collection, Detail, History, Library, Origin, Outcome, Playback, Progress,
     QueuePlacement, Shelf, Sonora, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, Menu, MenuItem, MenuSearch, Pin, PinKind, Scrollbar,
-    SubmenuState,
+    ActiveTheme as _, ArrowRing, Button, Menu, MenuItem, MenuPress, MenuSearch, Pin, PinKind,
+    Scrollbar, SubmenuState,
 };
 
 use crate::shared::confirm::Confirm;
 use crate::shared::local;
 use crate::shared::pins::Pinned as _;
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
+use crate::shared::shelved::Shelved;
 use crate::shared::smart_playlist::{SmartEdit, SmartPlaylistEditor};
 use crate::shared::tag_editor::TagEditor;
 
@@ -35,6 +39,8 @@ pub(crate) enum Item {
     Playlist(Playlist),
     Artist(SavedArtist),
     Track(Track),
+    /// A folder of playlists, carried as its pin since it has no model of its own.
+    Folder(Pin),
 }
 
 impl Item {
@@ -63,6 +69,18 @@ impl Item {
             Self::Playlist(playlist) => playlist_menu(playlist.clone(), playback, cx),
             Self::Artist(artist) => artist_menu(artist.clone(), playback, opened_here, cx),
             Self::Track(track) => menus.for_track(track, cx),
+            Self::Folder(pin) => folder_menu(pin, cx),
+        }
+    }
+
+    /// The pin the item hauls when it is dragged, as its card or row does.
+    pub(crate) fn pin(&self) -> Option<Pin> {
+        match self {
+            Self::Album(album) => album.pin(),
+            Self::Playlist(playlist) => playlist.pin(),
+            Self::Artist(artist) => artist.pin(),
+            Self::Track(track) => track.pin(),
+            Self::Folder(pin) => Some(pin.clone()),
         }
     }
 }
@@ -119,7 +137,7 @@ impl ItemMenu {
     pub fn for_album_tracks(
         &self,
         tracks: &[Track],
-        album_id: &str,
+        album_id: &ItemId,
         columns: TrackColumns,
         cx: &App,
     ) -> Menu {
@@ -133,7 +151,7 @@ impl ItemMenu {
         columns: TrackColumns,
         cx: &App,
     ) -> Menu {
-        let ids: Vec<String> = tracks.iter().filter_map(|track| track.id.clone()).collect();
+        let ids: Vec<TrackId> = tracks.iter().filter_map(|track| track.id.clone()).collect();
         let count = tracks.len();
         // A playlist that picks its own tracks offers no removal at all.
         if detail
@@ -143,7 +161,7 @@ impl ItemMenu {
         {
             return self.build(tracks, None, None, None, columns, cx);
         }
-        let remove = match ids.is_empty() {
+        let remove = match ids.is_empty() || !detail.read(cx).playlist_tracks_complete() {
             true => MenuItem::new(
                 "remove-from-playlist",
                 t!("menu-remove-tracks-from-playlist", count = count),
@@ -295,7 +313,7 @@ impl ItemMenu {
                                     });
                                     return;
                                 }
-                                let missing: Vec<String> = track_ids
+                                let missing: Vec<TrackId> = track_ids
                                     .iter()
                                     .filter(|id| {
                                         !library.read(cx).holds(&playlist.id, id).unwrap_or(false)
@@ -324,7 +342,7 @@ impl ItemMenu {
         tracks: &[Track],
         library_action: Option<MenuItem>,
         trailing: Option<MenuItem>,
-        current_album: Option<&str>,
+        current_album: Option<&ItemId>,
         columns: TrackColumns,
         cx: &App,
     ) -> Menu {
@@ -333,21 +351,18 @@ impl ItemMenu {
         };
         let count = tracks.len();
         let many = count > 1;
-        let held: Vec<String> = tracks.iter().filter_map(|track| track.id.clone()).collect();
-        let imported = !held.is_empty() && held.iter().all(|id| music::is_local_id(id));
-        let ids: Vec<String> = match imported {
+        let held: Vec<TrackId> = tracks.iter().filter_map(|track| track.id.clone()).collect();
+        let imported = !held.is_empty() && held.iter().all(TrackId::is_local);
+        let ids: Vec<TrackId> = match imported {
             true => held,
-            false => held
-                .into_iter()
-                .filter(|id| !music::is_local_id(id))
-                .collect(),
+            false => held.into_iter().filter(|id| !id.plays_locally()).collect(),
         };
         let shelf = match imported {
             true => Shelf::Local,
             false => Shelf::Streaming,
         };
-        let copy = (!many)
-            .then(|| copy_link_item("copy-track-link", MediaKind::Track, track.id.as_deref(), cx));
+        let link = track.id.as_ref().map(Shelved::track);
+        let copy = (!many).then(|| copy_link_item("copy-track-link", MediaKind::Track, link, cx));
         let queued: Vec<Track> = tracks
             .iter()
             .filter(|track| track.playable)
@@ -359,6 +374,7 @@ impl ItemMenu {
             "icons/list-start.svg",
             &queued,
             QueuePlacement::Next,
+            cx,
         );
         let queue = queue_item(
             "add-to-queue",
@@ -366,6 +382,7 @@ impl ItemMenu {
             "icons/list-plus.svg",
             &queued,
             QueuePlacement::End,
+            cx,
         );
         let last = queue_item(
             "play-last",
@@ -373,16 +390,21 @@ impl ItemMenu {
             "icons/list-end.svg",
             &queued,
             QueuePlacement::Last,
+            cx,
         );
         // A provider that lists no station tracks gets no station item at all, rather than one
-        // that plays the seed and stops.
-        let stations = Sonora::global(cx).session.read(cx).capabilities().radio;
+        // that plays the seed and stops. The provider asked is the one holding the track.
+        let stations = Sonora::global(cx)
+            .session
+            .read(cx)
+            .features_of(shelf)
+            .has::<dyn Radio>();
         let radio = match (many || !stations, track.id.is_some() && track.playable) {
             (true, _) => None,
             (false, true) => {
                 let track = track.clone();
                 Some(
-                    MenuItem::new("song-radio", t!("menu-song-radio"))
+                    MenuItem::new("song-radio", t!("menu-start-radio"))
                         .icon("icons/radio.svg")
                         .on_click(move |_, _, cx| {
                             let playback = Sonora::global(cx).playback.clone();
@@ -391,18 +413,18 @@ impl ItemMenu {
                 )
             }
             (false, false) => Some(
-                MenuItem::new("song-radio", t!("menu-song-radio"))
+                MenuItem::new("song-radio", t!("menu-start-radio"))
                     .icon("icons/radio.svg")
                     .disabled(),
             ),
         };
         let album = match (many, columns.album, track.album_id.clone()) {
             (true, _, _) | (false, true, _) => None,
-            (false, false, Some(id)) if Some(id.as_str()) == current_album => None,
+            (false, false, Some(id)) if Some(&id) == current_album => None,
             (false, false, Some(id)) => Some(
                 MenuItem::new("go-to-album", t!("menu-go-to-album"))
                     .icon("icons/disc-3.svg")
-                    .on_click(move |_, _, cx| navigate(Destination::Album(id.clone().into()), cx)),
+                    .on_click(move |_, _, cx| navigate(Destination::Album(id.text().into()), cx)),
             ),
             (false, false, None) => Some(
                 MenuItem::new("go-to-album", t!("menu-go-to-album"))
@@ -423,16 +445,16 @@ impl ItemMenu {
             (true, _, _) | (false, true, _) => None,
             (false, false, 0) => Some(
                 MenuItem::new("go-to-artist", t!("menu-go-to-artist"))
-                    .icon("icons/user.svg")
+                    .icon("icons/guitar.svg")
                     .disabled(),
             ),
             (false, false, 1) => {
                 let id = artists[0].1.clone();
                 Some(
                     MenuItem::new("go-to-artist", t!("menu-go-to-artist"))
-                        .icon("icons/user.svg")
+                        .icon("icons/guitar.svg")
                         .on_click(move |_, _, cx| {
-                            navigate(Destination::Artist(id.clone().into()), cx)
+                            navigate(Destination::Artist(id.text().into()), cx)
                         }),
                 )
             }
@@ -442,12 +464,12 @@ impl ItemMenu {
                     .max_h(gpui::px(360.))
                     .items(artists.into_iter().map(|(name, id)| {
                         MenuItem::new(format!("artist-{id}"), name).on_click(move |_, _, cx| {
-                            navigate(Destination::Artist(id.clone().into()), cx)
+                            navigate(Destination::Artist(id.text().into()), cx)
                         })
                     }));
                 Some(
                     MenuItem::new("go-to-artist", t!("menu-go-to-artist"))
-                        .icon("icons/user.svg")
+                        .icon("icons/guitar.svg")
                         .submenu(artist_menu, self.artist_submenu.clone()),
                 )
             }
@@ -458,7 +480,9 @@ impl ItemMenu {
             (false, Some(id)) => Some(
                 MenuItem::new("view-details", t!("menu-view-details"))
                     .icon("icons/info.svg")
-                    .on_click(move |_, _, cx| navigate(Destination::Song(id.clone().into()), cx)),
+                    .on_click(move |_, _, cx| {
+                        navigate(Destination::Song(id.to_string().into()), cx)
+                    }),
             ),
             (false, None) => Some(
                 MenuItem::new("view-details", t!("menu-view-details"))
@@ -485,6 +509,20 @@ impl ItemMenu {
             .on_click(move |_, _, cx| Confirm::delete_track_files(ids.clone(), cx))
         });
 
+        // Internet radio stations are no songs. They reach the queue only by being played, so
+        // they get the station's own menu instead.
+        if tracks
+            .iter()
+            .all(|track| track.id.as_ref().is_some_and(TrackId::is_station))
+        {
+            let stations = Sonora::global(cx).radio_stations.read(cx);
+            let mut groups = match (many, stations.of(track)) {
+                (false, Some(listed)) => crate::shared::station_menu::station_groups(listed),
+                _ => Vec::new(),
+            };
+            groups.push(trailing.into_iter().collect());
+            return sections(pin_shell("track-context-menu", pinnable, cx), groups);
+        }
         let add_to_playlist = match ids.is_empty() {
             true => None,
             false => Some(
@@ -521,17 +559,19 @@ impl ItemMenu {
     }
 }
 
-/// A queue item for the playable tracks of a selection. It is disabled when there are none, and
-/// picking it uses the same placement path for one song and several.
+/// A queue item for the playable tracks of a selection, on one placement path for one song and
+/// several. It is disabled when there are none, or when they would queue behind a station.
 fn queue_item(
     id: &'static str,
     label: SharedString,
     icon: &'static str,
     queued: &[Track],
     placement: QueuePlacement,
+    cx: &App,
 ) -> MenuItem {
     let item = MenuItem::new(id, label).icon(icon);
-    if queued.is_empty() {
+    let playback = Sonora::global(cx).playback.read(cx);
+    if queued.is_empty() || playback.mixes(queued, cx) {
         return item.disabled();
     }
     let queued = queued.to_vec();
@@ -558,13 +598,18 @@ fn sections(menu: Menu, groups: Vec<Vec<MenuItem>>) -> Menu {
         })
 }
 
+/// Starts a menu whose only tile is the pin of `pin`, for an item with nothing else to toggle.
+pub(crate) fn pin_shell(id: &'static str, pin: Option<Pin>, cx: &App) -> Menu {
+    item_shell(id, pin.map(|pin| pin_tile(pin, cx)).into_iter().collect())
+}
+
 /// Starts the menu of one song, album, artist or playlist at the shared width, with `tiles` on
 /// top when there are any.
 fn item_shell(id: &'static str, tiles: Vec<Tile>) -> Menu {
     let menu = Menu::new(id).min_w(ITEM_MENU_WIDTH);
     match tiles.is_empty() {
         true => menu,
-        false => menu.header(Tiles(tiles)),
+        false => menu.header_with_press(move |press| Tiles(tiles, press)),
     }
 }
 
@@ -637,14 +682,16 @@ impl FluentBuilder for Tile {}
 
 /// The row of toggles on top of an item menu: the favorite, the library where it is apart from
 /// the favorites, the download and the pin. The tiles share the row evenly, only a tile that is on
-/// has a fill, and they leave the menu open when picked.
+/// has a fill, and they leave the menu open when picked. Letting go of the press that opened the
+/// menu over a tile picks it, as it does over a row.
 #[derive(IntoElement)]
-struct Tiles(Vec<Tile>);
+struct Tiles(Vec<Tile>, Option<MenuPress>);
 
 impl RenderOnce for Tiles {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let tucked = ui::tucked(theme.radius, window);
+        let press = self.1;
         div()
             .flex()
             .flex_row()
@@ -684,7 +731,16 @@ impl RenderOnce for Tiles {
                         None => button.icon(icon),
                     })
                     .when_some(on_click, |button, click| {
-                        button.on_click(move |_, window, cx| click(window, cx))
+                        let released = click.clone();
+                        button
+                            .on_click(move |_, window, cx| click(window, cx))
+                            .when_some(press.clone(), |button, press| {
+                                button.on_mouse_up(press.button(), move |event, window, cx| {
+                                    if press.release(event, cx).is_some() {
+                                        released(window, cx);
+                                    }
+                                })
+                            })
                     })
             }))
     }
@@ -694,11 +750,7 @@ impl RenderOnce for Tiles {
 /// app cannot name again after a restart.
 fn pin_tile(pin: Pin, cx: &App) -> Tile {
     let pins = Sonora::global(cx).pins.clone();
-    let known = Sonora::global(cx)
-        .session
-        .read(cx)
-        .slug_for(&pin.id)
-        .is_some();
+    let known = pins.read(cx).slug_of(&pin, cx).is_some();
     let pinned = pins.read(cx).holds(&pin, cx);
     Tile::new(
         "tile-pin",
@@ -734,7 +786,7 @@ fn heart_tile(saved: bool) -> Tile {
 /// in which case they are all taken out, and the library and download tiles work the same way.
 fn track_tiles(
     tracks: &[Track],
-    ids: &[String],
+    ids: &[TrackId],
     shelf: Shelf,
     imported: bool,
     pin: Option<Pin>,
@@ -744,20 +796,20 @@ fn track_tiles(
     let library = sonora.library.clone();
     let editable = sonora.session.read(cx).shape_of(shelf).editable();
     let state = library.read(cx);
-    let actionable = |pending: fn(&Library, &str) -> bool| -> Vec<Track> {
+    let actionable = |pending: fn(&Library, &TrackId) -> bool| -> Vec<Track> {
         tracks
             .iter()
-            .filter(|track| track.id.as_deref().is_some_and(|id| !pending(state, id)))
+            .filter(|track| track.id.as_ref().is_some_and(|id| !pending(state, id)))
             .cloned()
             .collect()
     };
     // A pending change already shows in the library, so the tiles light up for where the
     // tracks are headed and are only disabled until it lands, the way the track rows do.
-    let named: Vec<&str> = tracks
+    let named: Vec<&TrackId> = tracks
         .iter()
-        .filter_map(|track| track.id.as_deref())
+        .filter_map(|track| track.id.as_ref())
         .collect();
-    let every = |test: fn(&Library, &str) -> bool| {
+    let every = |test: fn(&Library, &TrackId) -> bool| {
         !named.is_empty() && named.iter().all(|id| test(state, id))
     };
 
@@ -773,7 +825,7 @@ fn track_tiles(
                 }
                 let tracks = favorable
                     .iter()
-                    .filter(|track| !track.id.as_deref().is_some_and(|id| library.saved(id)))
+                    .filter(|track| !track.id.as_ref().is_some_and(|id| library.saved(id)))
                     .cloned()
                     .collect();
                 library.save_tracks(tracks, true, cx);
@@ -782,8 +834,8 @@ fn track_tiles(
     });
 
     let shelved = editable.then(|| {
-        let held = actionable(Library::pending_library);
-        let present = every(Library::in_library);
+        let held = actionable(Library::pending_track_library);
+        let present = every(Library::track_in_library);
         Tile::new("tile-library", "icons/library-big.svg", "menu-save-library")
             .active(present)
             .when(!held.is_empty(), |tile| {
@@ -791,8 +843,10 @@ fn track_tiles(
                 tile.on_click(move |_, cx| {
                     library.update(cx, |library, cx| {
                         for track in held.clone() {
-                            let there =
-                                track.id.as_deref().is_some_and(|id| library.in_library(id));
+                            let there = track
+                                .id
+                                .as_ref()
+                                .is_some_and(|id| library.track_in_library(id));
                             if there == present {
                                 library.set_track_in_library(track, !present, cx);
                             }
@@ -853,7 +907,17 @@ fn download_tile(
 /// is on its way, as in once every track is, and as failed when a track failed and none is
 /// left running. Nothing shows for a provider that cannot download, unless something is there
 /// to remove.
-fn track_download_tile(tracks: &[Track], ids: &[String], cx: &App) -> Option<Tile> {
+fn track_download_tile(tracks: &[Track], ids: &[TrackId], cx: &App) -> Option<Tile> {
+    // downloads keep the provider's own ids, since nothing else downloads
+    let ids: Vec<String> = ids
+        .iter()
+        .filter_map(TrackId::provider)
+        .map(str::to_owned)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let ids = ids.as_slice();
     let sonora = Sonora::global(cx);
     let downloads = sonora.downloads.clone();
     let state = downloads.read(cx);
@@ -865,7 +929,7 @@ fn track_download_tile(tracks: &[Track], ids: &[String], cx: &App) -> Option<Til
         () if states.contains(&Some(Progress::Failed)) => Some(Progress::Failed),
         () => None,
     };
-    if progress.is_none() && !sonora.session.read(cx).capabilities().downloads {
+    if progress.is_none() && !sonora.session.read(cx).downloads() {
         return None;
     }
     let done = match ids {
@@ -902,13 +966,13 @@ fn set_download_tile(saved: Saved, cx: &App) -> Option<Tile> {
         Saved::Album(album) => (Collection::Album, album.id.clone()),
         Saved::Playlist(playlist) => (Collection::Playlist, playlist.id.clone()),
     };
-    if music::is_local_id(&id) {
+    if id.is_local() {
         return None;
     }
     let sonora = Sonora::global(cx);
     let downloads = sonora.downloads.clone();
     let progress = downloads.read(cx).set(kind, &id);
-    if progress.is_none() && !sonora.session.read(cx).capabilities().downloads {
+    if progress.is_none() && !sonora.session.read(cx).downloads() {
         return None;
     }
     let done = Some(downloads.read(cx).share(kind, &id));
@@ -999,31 +1063,40 @@ pub(crate) fn album_menu(
         item_shell("album-context-menu", album_tiles(&album, cx)),
         vec![
             open_item(
-                Destination::Album(album_id.clone().into()),
+                Destination::Album(album_id.text().into()),
                 "menu-go-to-album",
                 cx,
             ),
             vec![add_to_playlist],
-            collection_queue_items(from, playback),
+            radio_item(
+                RadioSeed::Album,
+                &album_id,
+                album.name.clone(),
+                &playback,
+                cx,
+            )
+            .into_iter()
+            .chain(collection_queue_items(from, playback, cx))
+            .collect(),
             vec![copy_link_item(
                 "copy-album-link",
                 MediaKind::Album,
-                Some(&album_id),
+                Some(Shelved::item(&album_id)),
                 cx,
             )],
         ],
     )
 }
 
-/// The tiles of an artist menu: the follow heart where the provider can follow artists, and the
-/// pin.
+/// The tiles of an artist menu: the follow heart where the provider holding the artist can follow
+/// artists, and the pin.
 fn artist_tiles(artist: &SavedArtist, cx: &App) -> Vec<Tile> {
     let sonora = Sonora::global(cx);
     let follow = sonora
         .session
         .read(cx)
-        .capabilities()
-        .follow_artists
+        .client_of(Shelf::of(&artist.id))
+        .is_some()
         .then(|| {
             let state = sonora.library.read(cx);
             let saved = state.saved_artist(&artist.id);
@@ -1060,7 +1133,7 @@ pub(crate) fn artist_menu(
         false => vec![
             MenuItem::new("open-artist", t!("menu-go-to-artist"))
                 .icon("icons/info.svg")
-                .on_click(move |_, _, cx| navigate(Destination::Artist(opened.clone().into()), cx)),
+                .on_click(move |_, _, cx| navigate(Destination::Artist(opened.text().into()), cx)),
         ],
     };
 
@@ -1076,12 +1149,19 @@ pub(crate) fn artist_menu(
                     }),
             ]
             .into_iter()
-            .chain(collection_queue_items(queued_from, playback))
+            .chain(radio_item(
+                RadioSeed::Artist,
+                &artist_id,
+                artist.name.clone(),
+                &playback,
+                cx,
+            ))
+            .chain(collection_queue_items(queued_from, playback, cx))
             .collect(),
             vec![copy_link_item(
                 "copy-artist-link",
                 MediaKind::Artist,
-                Some(&artist_id),
+                Some(Shelved::item(&artist_id)),
                 cx,
             )],
         ],
@@ -1128,12 +1208,24 @@ fn playlist_tiles(playlist: &Playlist, cx: &App) -> Vec<Tile> {
 /// queue, the owner's edits and the link.
 pub(crate) fn playlist_menu(playlist: Playlist, playback: Entity<Playback>, cx: &App) -> Menu {
     let from = Origin::playlist(playlist.id.clone()).named(playlist.name.clone());
+    let radio = radio_item(
+        RadioSeed::Playlist,
+        &playlist.id,
+        playlist.name.clone(),
+        &playback,
+        cx,
+    );
     let copied = playlist.id.clone();
     let id = playlist.id.clone();
     let public = playlist.public;
-    let imported = music::is_local_id(&playlist.id);
+    let imported = playlist.id.is_local();
     let tiles = playlist_tiles(&playlist, cx);
-    let visibility = (!imported).then(|| {
+    let visibility_offered = Sonora::global(cx)
+        .session
+        .read(cx)
+        .features_of(Shelf::Streaming)
+        .has::<dyn PlaylistVisibility>();
+    let visibility = (!imported && visibility_offered).then(|| {
         MenuItem::new(
             "playlist-visibility",
             match public {
@@ -1152,30 +1244,33 @@ pub(crate) fn playlist_menu(playlist: Playlist, playback: Entity<Playback>, cx: 
             }
         })
     });
-    // Rules edit where the provider takes smart playlists and the account owns this one.
+    // Rules edit where the provider takes smart playlists and the account owns this one. A
+    // provider that cannot turn a hand-filled playlist into a smart one offers it only on a
+    // playlist it already fills from rules, which is one no track can be added to.
     let smart_rules = (playlist.owned
         && !imported
         && Sonora::global(cx)
             .session
             .read(cx)
-            .capabilities_of(Shelf::of(&playlist.id))
-            .smart_playlists)
-        .then(|| {
-            MenuItem::new("smart-playlist-rules", t!("smart-rules-edit-title"))
-                .icon("icons/list-plus.svg")
-                .on_click({
-                    let playlist = playlist.clone();
-                    move |_, window, cx| {
-                        SmartPlaylistEditor::open(
-                            SmartEdit::Rules {
-                                playlist: playlist.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                })
-        });
+            .features_of(Shelf::of(&playlist.id))
+            .get::<dyn SmartPlaylists>()
+            .is_some_and(|smart| smart.vocabulary().converts || playlist.read_only))
+    .then(|| {
+        MenuItem::new("smart-playlist-rules", t!("smart-rules-edit-title"))
+            .icon("icons/list-plus.svg")
+            .on_click({
+                let playlist = playlist.clone();
+                move |_, window, cx| {
+                    SmartPlaylistEditor::open(
+                        SmartEdit::Rules {
+                            playlist: playlist.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            })
+    });
     let actions = match playlist.owned {
         true => visibility
             .into_iter()
@@ -1210,15 +1305,22 @@ pub(crate) fn playlist_menu(playlist: Playlist, playback: Entity<Playback>, cx: 
     sections(
         item_shell("playlist-context-menu", tiles),
         vec![
-            open_item(Destination::Playlist(id.into()), "menu-go-to-playlist", cx),
-            collection_queue_items(from, playback),
+            open_item(
+                Destination::Playlist(id.text().into()),
+                "menu-go-to-playlist",
+                cx,
+            ),
+            radio
+                .into_iter()
+                .chain(collection_queue_items(from, playback, cx))
+                .collect(),
             actions,
             match imported {
                 true => Vec::new(),
                 false => vec![copy_link_item(
                     "copy-playlist-link",
                     MediaKind::Playlist,
-                    Some(&copied),
+                    Some(Shelved::item(&copied)),
                     cx,
                 )],
             },
@@ -1232,11 +1334,10 @@ pub(crate) fn liked_menu(playback: Entity<Playback>, cx: &App) -> Menu {
     let from = Origin::saved().named(pin.label());
 
     sections(
-        Menu::new("liked-context-menu").min_w(ITEM_MENU_WIDTH),
+        item_shell("liked-context-menu", vec![pin_tile(pin.clone(), cx)]),
         vec![
             open_item(Destination::from(&pin), "menu-go-to-playlist", cx),
-            collection_queue_items(from, playback),
-            vec![pin_action(&pin, cx)],
+            collection_queue_items(from, playback, cx),
         ],
     )
 }
@@ -1249,36 +1350,82 @@ pub(crate) fn item_menu(
 ) -> Menu {
     let library = Sonora::global(cx).library.clone();
     let built = match pin.kind {
-        PinKind::Album => library
-            .read(cx)
-            .album(&pin.id)
-            .cloned()
-            .map(|album| album_menu(album, playback.clone(), tracks, cx)),
+        PinKind::Album => Some(album_menu(
+            library
+                .read(cx)
+                .album(&state::pinned_item(pin))
+                .cloned()
+                .unwrap_or_else(|| pinned_album(pin)),
+            playback.clone(),
+            tracks,
+            cx,
+        )),
         PinKind::Playlist => library
             .read(cx)
-            .playlist(&pin.id)
+            .playlist(&state::pinned_item(pin))
             .cloned()
             .map(|playlist| playlist_menu(playlist, playback.clone(), cx)),
         PinKind::Artist => Some(artist_menu(
             library
                 .read(cx)
-                .artist(&pin.id)
+                .artist(&state::pinned_item(pin))
                 .cloned()
                 .unwrap_or_else(|| pinned_artist(pin)),
             playback.clone(),
             false,
             cx,
         )),
-        PinKind::Song => saved_track(&pin.id, cx).map(|track| tracks.for_track(&track, cx)),
+        PinKind::Song => {
+            saved_track(&state::pinned_track(pin), cx).map(|track| tracks.for_track(&track, cx))
+        }
         PinKind::Liked => Some(liked_menu(playback.clone(), cx)),
+        PinKind::Station => Some(pinned_station_menu(pin, cx)),
+        PinKind::Folder => Some(folder_menu(pin, cx)),
     };
 
     built.unwrap_or_else(|| sparse_menu(pin, playback, cx))
 }
 
+/// The menu of a folder of playlists: its pin and the way to its page. Nothing plays or queues
+/// a folder, and it has no link of its own to copy.
+pub(crate) fn folder_menu(pin: &Pin, cx: &App) -> Menu {
+    sections(
+        pin_shell("folder-context-menu", Some(pin.clone()), cx),
+        vec![open_item(
+            Destination::from(pin),
+            open_key(PinKind::Folder),
+            cx,
+        )],
+    )
+}
+
+/// The menu of a pinned station: the station's own while the Radio page lists it, else only the
+/// pin, so a station that is gone can still be taken down.
+fn pinned_station_menu(pin: &Pin, cx: &App) -> Menu {
+    let track = Track {
+        id: Some(state::pinned_track(pin)),
+        ..Track::default()
+    };
+    match Sonora::global(cx).radio_stations.read(cx).of(&track) {
+        Some(listed) => crate::shared::station_menu::station_menu(listed, cx),
+        None => pin_shell("station-menu", Some(pin.clone()), cx),
+    }
+}
+
+/// An album pinned from outside the library, such as from a song's row, rebuilt from what its
+/// pin keeps so it still gets the full album menu.
+fn pinned_album(pin: &Pin) -> Album {
+    Album {
+        id: state::pinned_item(pin),
+        name: pin.title.clone(),
+        cover: pin.cover.clone(),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn pinned_artist(pin: &Pin) -> SavedArtist {
     SavedArtist {
-        id: pin.id.clone(),
+        id: state::pinned_item(pin),
         name: pin.title.clone(),
         cover: pin.cover.clone(),
         ..Default::default()
@@ -1287,19 +1434,18 @@ pub(crate) fn pinned_artist(pin: &Pin) -> SavedArtist {
 
 fn sparse_menu(pin: &Pin, playback: Entity<Playback>, cx: &App) -> Menu {
     let destination = Destination::from(pin);
-    let copied = pin.id.clone();
+    let copied = Shelved::pinned(pin);
     let kind = media_kind(pin.kind);
     let open = MenuItem::new("open-pin", i18n::lookup(open_key(pin.kind), None))
         .icon("icons/info.svg")
         .on_click(move |_, _, cx| navigate(destination.clone(), cx));
 
     sections(
-        Menu::new("pin-context-menu").min_w(ITEM_MENU_WIDTH),
+        item_shell("pin-context-menu", vec![pin_tile(pin.clone(), cx)]),
         vec![
             vec![open],
-            transport_items(pin, playback),
-            vec![copy_link_item("copy-pin-link", kind, Some(&copied), cx)],
-            vec![pin_action(pin, cx)],
+            transport_items(pin, playback, cx),
+            vec![copy_link_item("copy-pin-link", kind, copied, cx)],
         ],
     )
 }
@@ -1310,14 +1456,18 @@ fn open_key(kind: PinKind) -> &'static str {
     match kind {
         PinKind::Album => "menu-go-to-album",
         PinKind::Playlist => "menu-go-to-playlist",
+        PinKind::Folder => "menu-go-to-folder",
         PinKind::Artist => "menu-go-to-artist",
         PinKind::Song => "menu-view-details",
         PinKind::Liked => "menu-go-to-playlist",
+        PinKind::Station => "nav-radio",
     }
 }
 
-/// The three queue placements share both their labels and their loading path.
-fn collection_queue_items(origin: Origin, playback: Entity<Playback>) -> Vec<MenuItem> {
+/// The three queue placements share both their labels and their loading path. They are greyed
+/// out under an internet radio station, which never ends for a song to follow it.
+fn collection_queue_items(origin: Origin, playback: Entity<Playback>, cx: &App) -> Vec<MenuItem> {
+    let live = playback.read(cx).listen_mode().live();
     [
         (
             "play-collection-next",
@@ -1344,25 +1494,35 @@ fn collection_queue_items(origin: Origin, playback: Entity<Playback>) -> Vec<Men
         let playback = playback.clone();
         let mut args = i18n::FluentArgs::new();
         args.set("count", 1);
-        MenuItem::new(id, i18n::lookup(label, Some(&args)))
-            .icon(icon)
-            .on_click(move |_, _, cx| {
-                playback.update(cx, |playback, cx| {
-                    playback.enqueue_collection(origin.clone(), placement, cx)
-                });
-            })
+        let item = MenuItem::new(id, i18n::lookup(label, Some(&args))).icon(icon);
+        if live {
+            return item.disabled();
+        }
+        item.on_click(move |_, _, cx| {
+            playback.update(cx, |playback, cx| {
+                playback.enqueue_collection(origin.clone(), placement, cx)
+            });
+        })
     })
     .collect()
 }
 
-fn transport_items(pin: &Pin, playback: Entity<Playback>) -> Vec<MenuItem> {
-    let played = Origin::from(pin);
+fn transport_items(pin: &Pin, playback: Entity<Playback>, cx: &App) -> Vec<MenuItem> {
+    let Some(played) = Origin::of_pin(pin) else {
+        return Vec::new();
+    };
+    let seed = match pin.kind {
+        PinKind::Album => Some(RadioSeed::Album),
+        PinKind::Playlist => Some(RadioSeed::Playlist),
+        PinKind::Artist => Some(RadioSeed::Artist),
+        PinKind::Song | PinKind::Liked | PinKind::Station | PinKind::Folder => None,
+    };
     let mut items = match pin.kind {
         PinKind::Song | PinKind::Artist => {
             let playing = playback.clone();
             let origin = played.clone();
             let (label, icon) = match pin.kind {
-                PinKind::Song => ("menu-song-radio", "icons/radio.svg"),
+                PinKind::Song => ("menu-start-radio", "icons/radio.svg"),
                 _ => ("menu-play-artist", "icons/play.svg"),
             };
             vec![
@@ -1375,32 +1535,47 @@ fn transport_items(pin: &Pin, playback: Entity<Playback>) -> Vec<MenuItem> {
         }
         _ => Vec::new(),
     };
-    if pin.kind != PinKind::Song {
-        items.extend(collection_queue_items(played, playback));
+    items.extend(seed.and_then(|seed| {
+        radio_item(
+            seed,
+            &state::pinned_item(pin),
+            pin.title.clone(),
+            &playback,
+            cx,
+        )
+    }));
+    if !matches!(pin.kind, PinKind::Song | PinKind::Station) {
+        items.extend(collection_queue_items(played, playback, cx));
     }
     items
 }
 
-/// Pins or unpins anything the app can open. Every context menu carries it, and the provider
-/// that keeps pins of its own is told alongside the local list.
-pub(crate) fn pin_action(pin: &Pin, cx: &App) -> MenuItem {
-    let pins = Sonora::global(cx).pins.clone();
-    let session = Sonora::global(cx).session.clone();
-    let known = session.read(cx).slug_for(&pin.id).is_some();
-    let pinned = pins.read(cx).holds(pin, cx);
-    let held = pin.clone();
-
-    let item = MenuItem::new(
-        "pin",
-        i18n::lookup(if pinned { "nav-unpin" } else { "nav-pin" }, None),
-    )
-    .icon("icons/pin.svg");
-    match known {
-        false => item.disabled(),
-        true => item.on_click(move |_, _, cx| {
-            pins.update(cx, |pins, cx| pins.toggle(held.clone(), cx));
-        }),
+/// Starts the radio of the `seed` collection `id`, which goes on with songs like it. `None` where
+/// the provider holding it seeds no radio at all.
+fn radio_item(
+    seed: RadioSeed,
+    id: &ItemId,
+    name: impl Into<SharedString>,
+    playback: &Entity<Playback>,
+    cx: &App,
+) -> Option<MenuItem> {
+    let stations = Sonora::global(cx)
+        .session
+        .read(cx)
+        .features_of(Shelf::of(id))
+        .has::<dyn Radio>();
+    if !stations {
+        return None;
     }
+    let origin = Origin::collection_radio(seed, id.clone()).named(name);
+    let playback = playback.clone();
+    Some(
+        MenuItem::new("start-radio", t!("menu-start-radio"))
+            .icon("icons/radio.svg")
+            .on_click(move |_, _, cx| {
+                playback.update(cx, |playback, cx| playback.play_origin(origin.clone(), cx));
+            }),
+    )
 }
 
 fn media_kind(kind: PinKind) -> MediaKind {
@@ -1408,48 +1583,70 @@ fn media_kind(kind: PinKind) -> MediaKind {
         PinKind::Album => MediaKind::Album,
         PinKind::Artist => MediaKind::Artist,
         PinKind::Playlist => MediaKind::Playlist,
-        PinKind::Song => MediaKind::Track,
-        PinKind::Liked => MediaKind::Playlist,
+        PinKind::Song | PinKind::Station => MediaKind::Track,
+        PinKind::Liked | PinKind::Folder => MediaKind::Playlist,
     }
 }
 
-fn saved_track(id: &str, cx: &App) -> Option<Track> {
+fn saved_track(id: &TrackId, cx: &App) -> Option<Track> {
     Sonora::global(cx)
         .library
         .read(cx)
-        .state(Shelf::of(id))
+        .state(Shelf::of_track(id))
         .tracks()
         .iter()
-        .find(|track| track.id.as_deref() == Some(id))
+        .find(|track| track.id.as_ref() == Some(id))
         .cloned()
 }
 
 /// The Copy link item. The link is made while the menu is built, so an item with no link shows
-/// up disabled and says why on hover.
-fn copy_link_item(id: &'static str, kind: MediaKind, target: Option<&str>, cx: &App) -> MenuItem {
+/// up disabled and says why on hover. A server that makes share links on request, such as
+/// Navidrome with sharing on, makes one on click instead.
+fn copy_link_item(
+    id: &'static str,
+    kind: MediaKind,
+    target: Option<Shelved>,
+    cx: &App,
+) -> MenuItem {
     let item = MenuItem::new(id, t!("menu-copy-link")).icon("icons/link.svg");
-    match share_link(kind, target, cx) {
-        Ok(url) => item.on_click(move |_, _, cx| {
+    let on_server = target
+        .as_ref()
+        .filter(|target| server_shares(target, cx))
+        .map(|target| target.id.clone());
+    match (share_link(kind, target.as_ref(), cx), on_server) {
+        (Ok(url), _) => item.on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
             Toasts::show(Outcome::Done, "toast-link-copied", cx);
         }),
-        Err(reason) => item.disabled().tooltip(reason),
+        (Err(_), Some(target)) => item.on_click(move |_, _, cx| {
+            let links = Sonora::global(cx).links.clone();
+            links.update(cx, |links, cx| links.share(kind, target.clone(), cx));
+        }),
+        (Err(reason), None) => item.disabled().tooltip(reason),
     }
 }
 
-/// The link that shares `id`, or the Fluent key of the reason there is none.
-fn share_link(kind: MediaKind, id: Option<&str>, cx: &App) -> Result<String, &'static str> {
-    let Some(id) = id else {
+/// Whether the signed-in provider's server makes a share link to `target` on request.
+fn server_shares(target: &Shelved, cx: &App) -> bool {
+    !target.shelf.local()
+        && Sonora::global(cx)
+            .session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .has::<dyn ServerShares>()
+}
+
+/// The link that shares `target`, or the Fluent key of the reason there is none.
+fn share_link(kind: MediaKind, target: Option<&Shelved>, cx: &App) -> Result<String, &'static str> {
+    let Some(target) = target else {
         return Err("menu-copy-link-none");
     };
-    let local = music::is_local_id(id);
-    let session = Sonora::global(cx).session.read(cx);
-    let client = match local {
-        true => session.local_client(),
-        false => session.client(),
-    };
-    client
-        .and_then(|client| client.share_url(kind, id))
+    let local = target.shelf.local();
+    Sonora::global(cx)
+        .session
+        .read(cx)
+        .client_of(target.shelf)
+        .and_then(|client| client.share_url(kind, &target.id))
         .ok_or(match local {
             true => "menu-copy-link-local",
             false => "menu-copy-link-none",
@@ -1457,7 +1654,8 @@ fn share_link(kind: MediaKind, id: Option<&str>, cx: &App) -> Result<String, &'s
 }
 
 /// The menu behind the playlists of the library page, which creates a playlist on `shelf`,
-/// a smart one where its provider takes them, or imports an M3U file into the local shelf.
+/// a smart one where its provider takes them, or imports a playlist file or a folder of music
+/// into the local shelf.
 pub(crate) fn new_playlist_menu(
     shelf: Shelf,
     on_create: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1468,8 +1666,10 @@ pub(crate) fn new_playlist_menu(
         && Sonora::global(cx)
             .session
             .read(cx)
-            .capabilities_of(shelf)
-            .smart_playlists;
+            .features_of(shelf)
+            .has::<dyn SmartPlaylists>();
+    // An import lands on the local shelf, which only exists once a music folder is configured.
+    let importable = !Sonora::global(cx).session.read(cx).local_paths().is_empty();
     Menu::new("playlist-background-menu")
         .item(
             MenuItem::new("create-playlist", t!("menu-new-playlist"))
@@ -1483,11 +1683,16 @@ pub(crate) fn new_playlist_menu(
                     SmartPlaylistEditor::open(SmartEdit::Create { shelf }, window, cx);
                 })
         }))
-        .item(
+        .items(importable.then(|| {
             MenuItem::new("import-playlist", t!("menu-import-playlist"))
                 .icon("icons/file-music.svg")
-                .on_click(|_, _, cx| local::import_playlist(cx)),
-        )
+                .on_click(|_, _, cx| local::import_playlist(cx))
+        }))
+        .items(importable.then(|| {
+            MenuItem::new("playlist-from-folder", t!("menu-playlist-from-folder"))
+                .icon("icons/folder-open.svg")
+                .on_click(|_, _, cx| local::playlist_from_folder(cx))
+        }))
 }
 
 /// The whole album or playlist a download tile acts on.

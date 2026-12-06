@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Entity, Task};
-use music::{Genre, GenreDetail, GenreSection, MusicApi};
+use music::{Genre, GenreDetail, GenreSection, ItemId, MusicApi};
 use serde::Deserialize;
 use tokio::task::AbortHandle;
 
-use crate::{Io, Session, SessionEvent, join, trim_heap};
+use crate::{Io, Session, SessionEvent, Shelf, join, trim_heap};
 
 /// How many bare genres get a picture fetched for them, which covers the first screens of tiles.
 const DRESSED: usize = 48;
@@ -19,7 +19,7 @@ const KEEP_COVERS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The pictures found for a provider's genres by genre id, with `None` for a genre known to have
 /// none.
-type Covers = HashMap<String, Option<String>>;
+type Covers = HashMap<ItemId, Option<String>>;
 
 /// The genres the search page browses. Nothing is fetched until a screen calls `load`, and a
 /// sign-in fetches them again only after that.
@@ -57,6 +57,13 @@ impl Genres {
                 this.error = None;
                 cx.notify();
             }
+            SessionEvent::LocalChanged if this.session.read(cx).local_only() && this.wanted => {
+                this.task = None;
+                this.dressing = None;
+                this.genres = Rc::new(Vec::new());
+                this.loading = false;
+                this.load(cx);
+            }
             SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
         })
         .detach();
@@ -78,13 +85,13 @@ impl Genres {
         self.genres.clone()
     }
 
-    pub fn adopt(&mut self, id: &str, cover: Option<String>, cx: &mut Context<Self>) {
+    pub fn adopt(&mut self, id: &ItemId, cover: Option<String>, cx: &mut Context<Self>) {
         let Some(cover) = cover else {
             return;
         };
         let Some(genre) = Rc::make_mut(&mut self.genres)
             .iter_mut()
-            .find(|genre| genre.id == id && genre.cover.is_none())
+            .find(|genre| genre.id == *id && genre.cover.is_none())
         else {
             return;
         };
@@ -93,9 +100,9 @@ impl Genres {
         cx.notify();
     }
 
-    pub fn forget(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub fn forget(&mut self, id: &ItemId, cx: &mut Context<Self>) {
         let kept = self.genres.len();
-        Rc::make_mut(&mut self.genres).retain(|genre| genre.id != id);
+        Rc::make_mut(&mut self.genres).retain(|genre| genre.id != *id);
         if self.genres.len() != kept {
             cx.notify();
         }
@@ -116,7 +123,7 @@ impl Genres {
         if self.loading || !self.genres.is_empty() {
             return;
         }
-        let Some(client) = self.session.read(cx).client() else {
+        let Some(client) = self.session.read(cx).browsing_client() else {
             return;
         };
 
@@ -148,7 +155,7 @@ impl Genres {
     /// provider within `KEEP_COVERS` go on at once, and the rest are fetched a few at a time and
     /// stored for the next launch. A genre whose picture cannot be found keeps the placeholder.
     fn dress(&mut self, client: Arc<dyn MusicApi>, cx: &mut Context<Self>) {
-        let listed: Vec<String> = self
+        let listed: Vec<ItemId> = self
             .genres
             .iter()
             .filter(|genre| genre.cover.is_none())
@@ -176,7 +183,7 @@ impl Genres {
                 .iter()
                 .filter_map(|id| Some((id.clone(), stored.get(id)?.clone())))
                 .collect();
-            let bare: Vec<String> = listed
+            let bare: Vec<ItemId> = listed
                 .into_iter()
                 .filter(|id| !known.contains_key(id))
                 .collect();
@@ -193,7 +200,7 @@ impl Genres {
                 let asked = batch.iter().map(|id| {
                     let client = client.clone();
                     let id = id.clone();
-                    join(io.spawn(async move { client.genre_cover(&id).await }))
+                    join(io.spawn(async move { client.genre_cover(id.as_str()).await }))
                 });
                 let found = futures::future::join_all(asked).await;
                 let kept = this.update(cx, |this, cx| {
@@ -227,7 +234,7 @@ impl Genres {
 }
 
 pub struct GenreDetails {
-    id: Option<String>,
+    id: Option<ItemId>,
     detail: Option<Arc<GenreDetail>>,
     sections: Rc<Vec<GenreSection>>,
     loading: bool,
@@ -257,6 +264,12 @@ impl GenreDetails {
                 this.clear();
                 cx.notify();
             }
+            SessionEvent::LocalChanged if this.session.read(cx).local_only() => {
+                if let Some(id) = this.id.clone() {
+                    this.clear();
+                    this.open(&id, cx);
+                }
+            }
             SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
         })
         .detach();
@@ -275,12 +288,15 @@ impl GenreDetails {
         }
     }
 
-    pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
+    pub fn id(&self) -> Option<&ItemId> {
+        self.id.as_ref()
     }
 
     pub fn name(&self) -> Option<&str> {
-        self.detail.as_ref().map(|detail| detail.name.as_str())
+        self.detail
+            .as_ref()
+            .map(|detail| detail.name.as_str())
+            .filter(|name| !name.is_empty())
     }
 
     pub fn sections(&self) -> Rc<Vec<GenreSection>> {
@@ -295,40 +311,29 @@ impl GenreDetails {
         self.error.as_deref()
     }
 
-    pub fn open(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.id.as_deref() == Some(id) && (self.loading || self.detail.is_some()) {
+    pub fn open(&mut self, id: &ItemId, cx: &mut Context<Self>) {
+        if self.id.as_ref() == Some(id) && (self.loading || self.detail.is_some()) {
             return;
         }
 
         self.clear();
         self.id = Some(id.to_owned());
-        let Some(catalog) = self.session.read(cx).catalog(id) else {
-            cx.notify();
-            return;
-        };
-        if let Some(detail) = catalog.peek_genre(id) {
-            self.adopt(id, detail, cx);
-            cx.notify();
-            return;
-        }
-        self.load(id.to_owned(), false, cx);
+        self.load(id.to_owned(), cx);
     }
 
-    /// Drops the page and fetches it again from the provider, past the catalog cache, so it
-    /// shows its loading state until the new sections land.
+    /// Drops the page and reads its sections again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else {
             return;
         };
         self.clear();
         self.id = Some(id.clone());
-        self.load(id, true, cx);
+        self.load(id, cx);
     }
 
-    /// Fetches the genre's sections. A `fresh` load drops the cached genre first, so the
-    /// provider is asked again.
-    fn load(&mut self, id: String, fresh: bool, cx: &mut Context<Self>) {
-        let Some(catalog) = self.session.read(cx).catalog(&id) else {
+    /// Fetches the genre's sections and applies its preview as soon as it arrives.
+    fn load(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::of(&id)) else {
             cx.notify();
             return;
         };
@@ -336,21 +341,38 @@ impl GenreDetails {
         self.loading = true;
         cx.notify();
 
+        let title = self
+            .genres
+            .read(cx)
+            .genres()
+            .iter()
+            .find(|genre| genre.id == id)
+            .map(|genre| genre.name.clone());
+        let (preview, mut updates) = tokio::sync::mpsc::channel(1);
         let request = self.io.spawn({
             let id = id.clone();
             async move {
-                if fresh {
-                    catalog.invalidate_genre(&id).await;
-                }
-                catalog.genre(&id).await
+                catalog
+                    .genre_with_preview(id.as_str(), title.as_deref(), preview)
+                    .await
             }
         });
         self.request = Some(request.abort_handle());
         self.task = Some(cx.spawn(async move |this, cx| {
+            if let Some(detail) = updates.recv().await {
+                this.update(cx, |this, cx| {
+                    if this.id.as_ref() == Some(&id) {
+                        this.sections = Rc::new(detail.sections.clone());
+                        this.detail = Some(Arc::new(detail));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
             let loaded = join(request).await;
 
             this.update(cx, |this, cx| {
-                if this.id.as_deref() != Some(id.as_str()) {
+                if this.id.as_ref() != Some(&id) {
                     return;
                 }
 
@@ -358,7 +380,8 @@ impl GenreDetails {
                 this.request = None;
                 match crate::settled(loaded, cx) {
                     Ok(detail) => this.adopt(&id, detail, cx),
-                    Err(reason) => this.error = Some(reason),
+                    Err(reason) if this.detail.is_none() => this.error = Some(reason),
+                    Err(reason) => log::warn!("genres: cannot finish loading {id}: {reason}"),
                 }
                 cx.notify();
             })
@@ -366,7 +389,7 @@ impl GenreDetails {
         }));
     }
 
-    fn adopt(&mut self, id: &str, detail: Arc<GenreDetail>, cx: &mut Context<Self>) {
+    fn adopt(&mut self, id: &ItemId, detail: Arc<GenreDetail>, cx: &mut Context<Self>) {
         let cover = detail.cover();
         self.genres
             .update(cx, |genres, cx| match detail.sections.is_empty() {

@@ -9,16 +9,13 @@
 //! file readable by the owner alone in the data folder the downloads share. There, copying the
 //! whole data folder carries the key along with the downloads.
 //!
-//! What goes in is what the provider sent, before its [`Body`](crate::stream::Body) touched it.
+//! What goes in is what the provider sent, before its [`Body`](sound::stream::Body) touched it.
 //! A Deezer track stays striped with Blowfish inside the vault, so its decrypted audio still
 //! never reaches the disk. An Apple Music track stays under Widevine and is licensed again on
 //! every play, so peeling off the vault's layer leaves nothing easier to play than the stream
 //! and nothing that plays once Apple stops handing out the key.
 //!
-//! Spotify is the exception. librespot keeps its own played files, as the CDN sent them and
-//! still under the key Spotify hands out on every play, in a folder inside the vault that
-//! [`Vault::foreign`] names. A Spotify download is sealed in the vault with that key beside it,
-//! so peeling off the vault's layer leaves all it takes to play the file.
+//! Spotify files stay encrypted in the vault, with the granted audio key sealed beside them.
 //!
 //! The owner of the machine can always read the master key out of their keychain or key file,
 //! or the audio out of the process. The vault keeps kept tracks from playing outside Sonora for
@@ -39,6 +36,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -49,9 +47,9 @@ use bytes::Bytes;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{digest, hkdf, hmac};
+use sound::stream::Source;
+use tempfile::NamedTempFile;
 use tokio::sync::watch;
-
-use crate::stream::Source;
 
 /// How much of a track one sealed chunk holds. Big enough that the tags cost nothing, small
 /// enough that a damaged chunk is found long before the decoder needs it.
@@ -66,8 +64,6 @@ pub const MASTER: usize = 32;
 const VERSION: &[u8] = b"sonora vault 1";
 /// What one track may take of the whole vault at most, as a fraction of the limit.
 const SHARE: u64 = 4;
-/// The folder inside the vault that players keeping their own files share.
-const FOREIGN: &str = "players";
 /// How long a half-written entry left by a crash stays before a sweep removes it.
 const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 /// The hidden folder beside a provider's plain downloads holding one index file per track,
@@ -81,22 +77,9 @@ const HEAD: usize = 64;
 /// milliseconds, so this only runs out while the keychain is prompting or stuck.
 const UNLOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// Tells apart the temporary files of two recordings running at once in one process.
-static WRITES: AtomicU64 = AtomicU64::new(0);
-/// Whether keeping played tracks is on, for a player that keeps its own files and is set up
-/// before any engine starts. Spotify reads it when its session opens.
-static KEEPING: AtomicBool = AtomicBool::new(false);
-/// The most the standard cache may hold, in bytes, for the same players.
-static LIMIT: AtomicU64 = AtomicU64::new(0);
-/// The players that keep their own files and are running, each with what empties its folder
-/// through the player itself.
-static PLAYERS: Mutex<Vec<(&'static str, Clear)>> = Mutex::new(Vec::new());
-
 /// Answers the facts a provider keeps beside a track once the whole track has arrived, or
 /// `None` when the provider cannot vouch that it has.
 type Describe = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
-/// Empties a player's own folder through the player, or answers false once the player is gone.
-type Clear = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// What a sealed block is, which its nonce carries so one cannot stand in for another.
 #[derive(Clone, Copy)]
@@ -166,14 +149,6 @@ impl Vault {
         Self::new(standard_root(), pinned_root(), limit)
     }
 
-    /// Tells a player that keeps its own files whether to keep them and how much the whole
-    /// cache may hold. Its session reads this when it opens, so a change reaches it at the next
-    /// sign-in.
-    pub fn set_keeping(on: bool, limit: u64) {
-        KEEPING.store(on, Ordering::Relaxed);
-        LIMIT.store(limit, Ordering::Relaxed);
-    }
-
     /// Changes how much the cache may hold. A lower limit evicts the least recently played
     /// tracks at once, which walks the cache on disk, so call it off the main thread.
     pub fn set_limit(&self, limit: u64) {
@@ -190,40 +165,6 @@ impl Vault {
     /// Whether tracks that only played are cached. Downloads are kept either way.
     pub fn set_caching(&self, on: bool) {
         self.caching.store(on, Ordering::Relaxed);
-    }
-
-    /// Where a player that keeps its own files keeps them when keeping is on, and how many bytes
-    /// it may keep there. The folder is made private before the player can create it.
-    ///
-    /// The listener's limit covers the whole cache, the player's folder included. The player
-    /// gets what Sonora's own entries leave of it, and at least half, so the oldest of those
-    /// entries are evicted here when they take more. The share is fixed for the session, so a
-    /// new limit reaches the player at its next sign-in.
-    pub(crate) fn foreign(player: &str) -> Option<(PathBuf, u64)> {
-        if !KEEPING.load(Ordering::Relaxed) {
-            return None;
-        }
-        let root = standard_root();
-        let folder = root.join(FOREIGN).join(player);
-        if let Err(error) = create_private(&root)
-            .and_then(|()| create_private(&root.join(FOREIGN)))
-            .and_then(|()| create_private(&folder))
-        {
-            log::warn!("vault: {player} keeps no files: {error:#}");
-            return None;
-        }
-        let limit = LIMIT.load(Ordering::Relaxed);
-        let own = evict(&root, limit - limit / 2);
-        Some((folder, limit.saturating_sub(own)))
-    }
-
-    /// Registers a running player that keeps its own files, with `clear` emptying its folder
-    /// through the player so its own count of what it keeps stays true. `clear` answers false
-    /// once the player is gone. A later registration for the same player replaces this one.
-    pub(crate) fn adopt(player: &'static str, clear: impl Fn() -> bool + Send + Sync + 'static) {
-        let mut players = PLAYERS.lock().unwrap_or_else(|held| held.into_inner());
-        players.retain(|(name, _)| *name != player);
-        players.push((player, Box::new(clear)));
     }
 
     /// A fresh random master key, for a machine whose keychain has none yet.
@@ -277,7 +218,7 @@ impl Vault {
 
     /// The part of the vault one provider keeps its tracks in. `provider` names its folder and
     /// goes into every key, so no provider can open another's entries.
-    pub(crate) fn shelf(self: &Arc<Self>, provider: &'static str) -> Shelf {
+    pub fn shelf(self: &Arc<Self>, provider: &'static str) -> Shelf {
         Shelf {
             vault: self.clone(),
             provider,
@@ -286,23 +227,16 @@ impl Vault {
         }
     }
 
-    /// Removes every cached track. Downloads stay. A running player's own files are removed
-    /// through the player, which keeps its folder and its count of what it holds.
+    /// Removes every cached track while keeping downloads.
     pub fn forget(&self) {
-        let players = PLAYERS.lock().unwrap_or_else(|held| held.into_inner());
         let mut failed = false;
         for item in fs::read_dir(&self.root).into_iter().flatten().flatten() {
             let path = item.path();
-            let removed = match item.file_name() == FOREIGN {
-                true => forget_players(&path, &players),
-                false => remove(&path),
-            };
-            if let Err(error) = removed {
+            if let Err(error) = remove(&path) {
                 failed = true;
                 log::warn!("vault: cannot forget the cached tracks: {error}");
             }
         }
-        drop(players);
         if !failed {
             log::info!("vault: forgot every cached track");
         }
@@ -318,8 +252,7 @@ impl Vault {
         Ok(folder)
     }
 
-    /// What the cache and the downloads take on disk, in bytes, the cache counting the files
-    /// players keep for themselves. It walks both folders, so call it off the main thread.
+    /// What the cache and the downloads take on disk, in bytes. Walks both folders.
     pub fn usage(&self) -> (u64, u64) {
         (footprint(&self.root), footprint(&self.pinned))
     }
@@ -362,14 +295,12 @@ impl Vault {
     }
 
     /// Counts a new cache entry of `size` bytes and evicts the least recently played ones once
-    /// the cache, players' own files included, holds more than its limit.
+    /// the cache holds more than its limit.
     fn settle(&self, size: u64) {
         let over = {
             let mut used = self.used.lock().unwrap_or_else(|held| held.into_inner());
             *used = used.map(|used| used.saturating_add(size));
-            used.is_none_or(|used| {
-                used.saturating_add(footprint(&self.root.join(FOREIGN))) > self.limit()
-            })
+            used.is_none_or(|used| used > self.limit())
         };
         if over {
             self.sweep();
@@ -377,13 +308,16 @@ impl Vault {
     }
 
     /// Drops what a crash left half-written in either place and the least recently played cache
-    /// entries until they and the players' own files fit the limit. Only a player removes its
-    /// own files, so those are counted and never evicted here.
+    /// entries until the cache fits its limit.
     fn sweep(&self) {
         let limit = self.limit();
         abandoned(&self.pinned);
-        let room = limit.saturating_sub(footprint(&self.root.join(FOREIGN)));
-        let own = evict(&self.root, room);
+        if let Err(error) = fs::remove_dir_all(self.root.join("players"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("vault: cannot remove the obsolete player cache: {error}");
+        }
+        let own = evict(&self.root, limit);
         *self.used.lock().unwrap_or_else(|held| held.into_inner()) = Some(own);
     }
 }
@@ -416,7 +350,7 @@ impl fmt::Debug for Shelf {
 
 impl Shelf {
     /// The same shelf for ids that are only unique within `scope`.
-    pub(crate) fn within(mut self, scope: impl Into<String>) -> Self {
+    pub fn within(mut self, scope: impl Into<String>) -> Self {
         self.scope = scope.into();
         self
     }
@@ -424,13 +358,13 @@ impl Shelf {
     /// The same shelf with downloads kept as plain audio files another player opens. Only for a
     /// provider whose bytes carry no protection of their own, since a plain download is exactly
     /// what the provider sent.
-    pub(crate) fn plain(mut self) -> Self {
+    pub fn plain(mut self) -> Self {
         self.plain = true;
         self
     }
 
     /// Whether downloads on this shelf are kept as plain files.
-    pub(crate) fn keeps_plain(&self) -> bool {
+    pub fn keeps_plain(&self) -> bool {
         self.plain
     }
 
@@ -442,7 +376,7 @@ impl Shelf {
     /// `variant` is whatever changes the bytes for the same id, such as the quality asked for.
     /// A download is found whatever the variant, since the listener asked for that copy. A
     /// lookup made while the vault is still unlocking waits for it, up to [`UNLOCK_WAIT`].
-    pub(crate) async fn find(&self, id: &str, variant: &str) -> Option<Kept> {
+    pub async fn find(&self, id: &str, variant: &str) -> Option<Kept> {
         if let Some(kept) = self.find_plain(id) {
             return Some(kept);
         }
@@ -457,19 +391,19 @@ impl Shelf {
         if !self.is_wanted(id) {
             return Some(kept);
         }
-        let shelf = self.clone();
-        let owned = id.to_owned();
-        let promoted = tokio::task::spawn_blocking(move || shelf.promote(&owned, kept))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|promoted| promoted);
-        match promoted {
+        match self.promote_cached(id, kept).await {
             Ok(kept) => Some(kept),
             Err(error) => {
                 log::warn!("vault: cannot move a cached track to the downloads: {error:#}");
                 self.find_in(prk, Place::Cache, id, variant)
             }
         }
+    }
+
+    async fn promote_cached(&self, id: &str, kept: Kept) -> Result<Kept> {
+        let shelf = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || shelf.promote(&id, kept)).await?
     }
 
     /// Wraps `source` so that everything it yields is sealed into the vault as it passes, and
@@ -481,7 +415,7 @@ impl Shelf {
     /// A track being downloaded goes to the downloads, and any other to the cache while caching
     /// is on. The source passes through untouched whatever happens to the vault. A disk that
     /// refuses the entry only means the track is not kept.
-    pub(crate) fn keep<S: Source>(
+    pub fn keep<S: Source>(
         &self,
         id: &str,
         variant: &str,
@@ -503,39 +437,29 @@ impl Shelf {
         Recording { source, pending }
     }
 
-    /// Keeps a whole track that arrived in one piece as a download, with the provider's `facts`
-    /// beside it.
-    pub(crate) fn pin(&self, id: &str, facts: Vec<u8>, bytes: &[u8]) -> Result<()> {
-        let mut pending = self
-            .begin(Place::Pinned, id, "", Box::new(move || Some(facts)))?
-            .context("the vault is locked")?;
-        pending.write(bytes)?;
-        pending.commit()
-    }
-
     /// The download of track `id`, ready to be read anywhere in it, for a player that seeks in
     /// the file itself.
-    pub(crate) fn open_pinned(&self, id: &str) -> Option<(Vec<u8>, StoredReader)> {
+    pub fn open_pinned(&self, id: &str) -> Option<(Vec<u8>, StoredReader)> {
         let kept = self.find_download(id)?;
         Some((kept.facts, kept.source.into_reader(kept.length)))
     }
 
     /// Marks track `id` as being downloaded, so the next fetch of it is kept as a download.
     /// `label` names the file when the download is plain, and `None` names it after a hash.
-    pub(crate) fn want(&self, id: &str, label: Option<String>) {
+    pub fn want(&self, id: &str, label: Option<String>) {
         self.vault
             .wanted()
             .insert((self.provider, id.to_owned()), label);
     }
 
     /// Ends what [`want`](Self::want) started.
-    pub(crate) fn unwant(&self, id: &str) {
+    pub fn unwant(&self, id: &str) {
         self.vault.wanted().remove(&(self.provider, id.to_owned()));
     }
 
     /// Whether track `id` has been downloaded. It answers no while the vault is still unlocking,
     /// so an engine calls [`settle`](Self::settle) first.
-    pub(crate) fn holds(&self, id: &str) -> bool {
+    pub fn holds(&self, id: &str) -> bool {
         self.plain_file(id).is_some() || self.holds_sealed(id)
     }
 
@@ -550,14 +474,14 @@ impl Shelf {
     /// Whether track `id` is still sealed on a shelf that keeps plain files, as a download made
     /// before the shelf did is, so [`unseal`](Self::unseal) has something to do. It answers no
     /// while the vault is locked.
-    pub(crate) fn sealed_download(&self, id: &str) -> bool {
+    pub fn sealed_download(&self, id: &str) -> bool {
         self.plain && self.holds_sealed(id)
     }
 
     /// Rewrites a sealed download of track `id` as a plain file named after `label`, and removes
     /// the sealed copy once the plain one is in place. It reads and writes the whole track, so it
     /// runs on a blocking thread.
-    pub(crate) fn unseal(&self, id: &str, label: Option<String>) -> Result<()> {
+    pub fn unseal(&self, id: &str, label: Option<String>) -> Result<()> {
         if !self.plain {
             return Ok(());
         }
@@ -584,17 +508,17 @@ impl Shelf {
 
     /// Whether track `id` has been downloaded, or may have been since the vault is still
     /// unlocking and cannot tell yet.
-    pub(crate) fn may_hold(&self, id: &str) -> bool {
+    pub fn may_hold(&self, id: &str) -> bool {
         self.vault.unlocking() || self.holds(id)
     }
 
     /// Waits up to [`UNLOCK_WAIT`] for the vault to have its key or give up on it.
-    pub(crate) async fn settle(&self) {
+    pub async fn settle(&self) {
         self.vault.ready().await;
     }
 
     /// Removes the download of track `id`.
-    pub(crate) fn discard(&self, id: &str) {
+    pub fn discard(&self, id: &str) {
         self.discard_plain(id);
         let Some(prk) = self.vault.keys.get() else {
             return;
@@ -609,7 +533,8 @@ impl Shelf {
         }
     }
 
-    fn is_wanted(&self, id: &str) -> bool {
+    /// Whether track `id` is being downloaded, so what arrives for it goes to the downloads.
+    pub fn is_wanted(&self, id: &str) -> bool {
         self.vault
             .wanted()
             .contains_key(&(self.provider, id.to_owned()))
@@ -817,12 +742,7 @@ impl Shelf {
             .fill(&mut salt)
             .map_err(|_| anyhow!("cannot draw a salt"))?;
         let key = self.key(prk, &salt)?;
-        let temporary = folder.join(format!(
-            ".{name}.{}.{}",
-            std::process::id(),
-            WRITES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = private_file(&temporary)?;
+        let mut file = NamedTempFile::new_in(&folder).context("cannot stage the entry")?;
         file.write_all(&salt).context("cannot start the entry")?;
         let (cache, ceiling) = match place {
             Place::Cache => (Some(self.vault.clone()), self.vault.limit() / SHARE),
@@ -831,7 +751,6 @@ impl Shelf {
         Ok(Some(Pending {
             cache,
             path,
-            temporary,
             name,
             file,
             key: Some(key),
@@ -856,12 +775,7 @@ impl Shelf {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let temporary = folder.join(format!(
-            ".{name}.{}.{}",
-            std::process::id(),
-            WRITES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let file = private_file(&temporary)?;
+        let file = NamedTempFile::new_in(&folder).context("cannot stage the download")?;
         let label = self
             .vault
             .wanted()
@@ -871,7 +785,6 @@ impl Shelf {
         Ok(Pending {
             cache: None,
             path: folder,
-            temporary,
             name,
             file,
             key: None,
@@ -932,19 +845,19 @@ impl Shelf {
 }
 
 /// A kept track, ready to be played again.
-pub(crate) struct Kept {
+pub struct Kept {
     /// What the provider stored beside the track when it was kept.
-    pub(crate) facts: Vec<u8>,
+    pub facts: Vec<u8>,
     /// The length of the track as the provider sent it.
-    pub(crate) length: u64,
+    pub length: u64,
     /// The track, chunk by chunk, as the provider sent it.
-    pub(crate) source: Stored,
+    pub source: Stored,
 }
 
 /// The bytes of a kept track, read a chunk at a time as the stream asks for them. A sealed
 /// chunk that fails to open removes the entry, so the next play downloads the track again. A
 /// plain download is read as it lies and never removed here.
-pub(crate) struct Stored {
+pub struct Stored {
     file: File,
     /// What opens each chunk, or `None` for a plain download.
     key: Option<LessSafeKey>,
@@ -972,7 +885,7 @@ impl Source for Stored {
 
 impl Stored {
     /// The same bytes read anywhere in them. `length` is how long the track is.
-    pub(crate) fn into_reader(self, length: u64) -> StoredReader {
+    pub fn into_reader(self, length: u64) -> StoredReader {
         StoredReader {
             file: self.file,
             key: self.key,
@@ -1011,7 +924,7 @@ impl Stored {
 
 /// A kept track read anywhere in it. Every chunk but the last holds [`CHUNK`] bytes, so a
 /// position names its chunk directly, and the chunk last opened is held for the reads after it.
-pub(crate) struct StoredReader {
+pub struct StoredReader {
     file: File,
     /// What opens each chunk, or `None` for a plain download.
     key: Option<LessSafeKey>,
@@ -1026,7 +939,7 @@ pub(crate) struct StoredReader {
 
 impl StoredReader {
     /// How long the track is.
-    pub(crate) fn length(&self) -> u64 {
+    pub fn length(&self) -> u64 {
         self.length
     }
 
@@ -1094,7 +1007,7 @@ impl Seek for StoredReader {
 }
 
 /// A source whose bytes are sealed into the vault as they pass through.
-pub(crate) struct Recording<S> {
+pub struct Recording<S> {
     source: S,
     /// The entry being written, until it is kept or given up on.
     pending: Option<Pending>,
@@ -1102,7 +1015,7 @@ pub(crate) struct Recording<S> {
 
 impl<S> Recording<S> {
     /// A source that passes through without keeping anything, for a provider with no shelf.
-    pub(crate) fn through(source: S) -> Self {
+    pub fn through(source: S) -> Self {
         Self {
             source,
             pending: None,
@@ -1134,9 +1047,8 @@ struct Pending {
     cache: Option<Arc<Vault>>,
     /// Where a sealed entry goes, or the folder a plain download goes into.
     path: PathBuf,
-    temporary: PathBuf,
     name: String,
-    file: File,
+    file: NamedTempFile,
     /// Seals every chunk and the facts, or `None` for a plain download.
     key: Option<LessSafeKey>,
     /// What only a plain download needs.
@@ -1228,8 +1140,11 @@ impl Pending {
         self.file.write_all(&facts)?;
         self.file.write_all(&sealed.to_le_bytes())?;
         self.file.flush()?;
-        let size = self.file.metadata()?.len();
-        fs::rename(&self.temporary, &self.path).context("cannot move the entry into place")?;
+        let size = self.file.as_file().metadata()?.len();
+        self.file
+            .persist(&self.path)
+            .map_err(io::Error::from)
+            .context("cannot move the entry into place")?;
         log::debug!(
             "vault: kept a track, {:.1} MiB",
             size as f64 / (1024.0 * 1024.0)
@@ -1254,14 +1169,29 @@ impl Pending {
             let at = read.iter().position(|byte| *byte == b'\n')?;
             String::from_utf8(read[..at].to_vec()).ok()
         });
-        let path = (1..)
-            .map(|count| match count {
-                1 => self.path.join(format!("{stem}.{extension}")),
-                _ => self.path.join(format!("{stem} ({count}).{extension}")),
-            })
-            .find(|path| !path.exists())
-            .context("there is no free name for the download")?;
-        fs::rename(&self.temporary, &path).context("cannot move the download into place")?;
+        let mut file = self.file;
+        let mut names = (1..).map(|count| match count {
+            1 => self.path.join(format!("{stem}.{extension}")),
+            _ => self.path.join(format!("{stem} ({count}).{extension}")),
+        });
+        let path = loop {
+            let candidate = names
+                .find(|path| !path.exists())
+                .context("there is no free name for the download")?;
+            match file.persist_noclobber(&candidate) {
+                Ok(_) => break candidate,
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    file = error.file
+                }
+                Err(error) => {
+                    return Err(io::Error::from(error))
+                        .context("cannot move the download into place");
+                }
+            }
+        };
+        let path = DropGuard::new(path, |path| {
+            fs::remove_file(path).ok();
+        });
         let file_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1270,21 +1200,13 @@ impl Pending {
         index.extend_from_slice(file_name.as_bytes());
         index.push(b'\n');
         index.extend_from_slice(&told);
-        let temporary = plain.index.with_extension(format!(
-            "{}.{}",
-            std::process::id(),
-            WRITES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = private_file(&temporary)
-            .and_then(|mut file| file.write_all(&index).context("cannot write the index"))
-            .and_then(|()| {
-                fs::rename(&temporary, &plain.index).context("cannot move the index into place")
-            });
-        if let Err(error) = written {
-            fs::remove_file(&temporary).ok();
-            fs::remove_file(&path).ok();
-            return Err(error);
-        }
+        let directory = plain.index.parent().context("the index has no folder")?;
+        let mut file = NamedTempFile::new_in(directory).context("cannot stage the index")?;
+        file.write_all(&index).context("cannot write the index")?;
+        file.persist(&plain.index)
+            .map_err(io::Error::from)
+            .context("cannot move the index into place")?;
+        DropGuard::dismiss(path);
         if let Some(older) = older.filter(|older| *older != file_name && !older.contains('/')) {
             fs::remove_file(self.path.join(older)).ok();
         }
@@ -1311,13 +1233,6 @@ impl Pending {
         self.buffer.clear();
         self.index += 1;
         Ok(())
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        // Once the entry is in place the temporary name is gone and this finds nothing.
-        fs::remove_file(&self.temporary).ok();
     }
 }
 
@@ -1456,25 +1371,9 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Empties the folder of players keeping their own files. A running player clears its own
-/// folder through `players`, and the folder of any other is removed.
-fn forget_players(folder: &Path, players: &[(&'static str, Clear)]) -> io::Result<()> {
-    for item in fs::read_dir(folder)?.flatten() {
-        let name = item.file_name();
-        let running = players
-            .iter()
-            .find(|(player, _)| name == *player)
-            .is_some_and(|(_, clear)| clear());
-        if !running {
-            remove(&item.path())?;
-        }
-    }
-    Ok(())
-}
-
 /// Evicts the least recently played entries under `root` until they take `room` bytes or
 /// fewer, and answers what they take after. Half-written entries a crash left are dropped on
-/// the way, and the folder of players keeping their own files is left alone.
+/// the way.
 fn evict(root: &Path, room: u64) -> u64 {
     let mut entries = abandoned(root);
     entries.sort_unstable_by_key(|(_, used, _)| *used);
@@ -1488,17 +1387,6 @@ fn evict(root: &Path, room: u64) -> u64 {
         }
     }
     total
-}
-
-/// A new file readable and writable by the owner alone.
-fn private_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .with_context(|| format!("cannot create {}", path.display()))
 }
 
 /// Sonora's vault folder, `$XDG_CACHE_HOME/sonora/vault`.
@@ -1530,15 +1418,11 @@ fn pinned_root() -> PathBuf {
 }
 
 /// Removes what a crash left half-written under `root` a while ago, and answers every whole
-/// entry there with when it last played and its size. The folder of players keeping their own
-/// files is left alone.
+/// entry there with when it last played and its size.
 fn abandoned(root: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     let now = SystemTime::now();
     let mut entries = Vec::new();
     for shelf in fs::read_dir(root).into_iter().flatten().flatten() {
-        if shelf.file_name() == FOREIGN {
-            continue;
-        }
         for item in fs::read_dir(shelf.path()).into_iter().flatten().flatten() {
             let Ok(metadata) = item.metadata() else {
                 continue;

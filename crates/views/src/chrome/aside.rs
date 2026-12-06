@@ -9,26 +9,27 @@ use gpui::accesskit::{Role, Toggled};
 use gpui::{
     Animation, AnimationExt as _, App, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
     FontWeight, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    Size, SpringConfig, SpringState, Task, UniformListScrollHandle, Window, canvas, div,
-    ease_in_out, px, relative, size, svg, uniform_list,
+    Size, SpringConfig, SpringState, Task, TextShadow, UniformListScrollHandle, Window, canvas,
+    div, ease_in_out, px, relative, size, svg, uniform_list,
 };
 use i18n::t;
-use music::{Contributor, Shape, Track, Voice};
+use music::features::Radio;
+use music::{Contributor, RadioSeed, Shape, Track, TrackId, Voice};
 use router::{Destination, LibraryTab, Link as _};
 use state::{
-    AppSettings, Lyrics, LyricsState, Network, Playback, PlaybackState, Queue, QueuePosition,
-    QueueSections as Sections, QueueSlot as Slot, QueueView, RomanizationScripts, Shelf, SideTab,
-    Sonora, Whence,
+    AppSettings, ListenMode, Lyrics, LyricsState, Network, Playback, PlaybackState, Queue,
+    QueuePosition, QueueSections as Sections, QueueSlot as Slot, QueueView, RomanizationScripts,
+    Shelf, SideTab, Sonora, Whence,
 };
 use ui::{
-    ActiveTheme as _, Avatar, Button, Card, DraggedPin, Edge, Glowing as _, Initials, Motion,
-    Motioned as _, PREFETCH_REACH, Pin, Pinnable as _, Popup, Scrollbar, Scroller, Spot, Springs,
-    Tails as _, Text, Vacancy, drop_gap, drop_marker, ease_out_cubic, ease_out_expo, eyebrow,
-    faint, mix, prefetch, snapped, vacant,
+    ActiveTheme as _, Avatar, Button, Card, ClippedText, DraggedPin, Edge, Glowing as _, Initials,
+    Motion, Motioned as _, PREFETCH_REACH, Perch, Pin, Pinnable as _, Popup, Scrollbar, Scroller,
+    Spot, Springs, Tails as _, Text, Vacancy, drop_gap, drop_marker, ease_out_cubic, ease_out_expo,
+    eyebrow, faint, mix, prefetch, snapped, vacant,
 };
 use unicode_bidi::{BidiClass, Direction};
 
-use crate::chrome::{Chrome, section_label};
+use crate::chrome::{Chrome, PlayerBar, section_label};
 use crate::shared::menus::ItemMenu;
 use crate::shared::pins::Pinned as _;
 use crate::shared::{effects, quiet};
@@ -48,7 +49,8 @@ const HAZE: f32 = 0.45;
 const VERSE_FADE: f32 = 1.25;
 const PAST: f32 = 0.4;
 const AHEAD: f32 = 0.6;
-const REVEAL: f32 = 0.6;
+/// How wide the soft edge of the karaoke fill is, relative to the verse size.
+const REVEAL: f32 = 1.2;
 const ACTIVE_VERSE_GROWTH: Pixels = px(2.);
 const FULLSCREEN_VERSE_GROWTH: Pixels = px(3.);
 /// Space between phrases, relative to the resting verse size.
@@ -101,15 +103,91 @@ const SETTLE: std::time::Duration = std::time::Duration::from_secs(4);
 const AWAY: std::time::Duration = std::time::Duration::from_secs(1);
 /// How far the place a put verse belongs may drift, in pixels, before the sheet is put again.
 const PUT_REST: f32 = 0.5;
+/// How long before the song ends a plain sheet scrolling along with it reaches its end.
+const PLAIN_TAIL: std::time::Duration = std::time::Duration::from_secs(10);
+/// How far a scrolling plain sheet may move between frames, in pixels, and still count as its
+/// own step rather than the reader's scroll.
+const PLAIN_REST: f32 = 0.5;
+/// The longest step, in pixels, a plain sheet following the song takes at once. A longer one,
+/// after a seek or a return to the song, glides there.
+const PLAIN_STEP: f32 = 2.;
 const INSTRUMENTAL_BREAK: std::time::Duration = std::time::Duration::from_secs(5);
-const SWEEP_LEAST: std::time::Duration = std::time::Duration::from_millis(180);
 // karaoke sweep ceiling
 const KARAOKE_HZ: u32 = 45;
 const KARAOKE_FRAME: std::time::Duration =
     std::time::Duration::from_nanos(1_000_000_000 / KARAOKE_HZ as u64);
-const SWEEP_STRETCH: f32 = 1.4;
-const SWEPT: f32 = 0.98;
 const LANDING: f32 = 0.2;
+/// How many frames in a row the panel asks for to measure a list its last frame left without
+/// bounds, so one laid out with no room never draws every frame waiting for some.
+const REMEASURE: u8 = 4;
+/// How far a sung letter of a karaoke verse stands above its line, relative to the verse size.
+const LETTER_RISE: f32 = 0.07;
+/// The shortest time, in seconds, a word takes to rise. A word starts its rise the moment the
+/// sweep reaches it, and a syllable held longer than this stretches its rise to match.
+const RISE_LEAST: f32 = 1.1;
+/// The finest step a rising word moves by, in device pixels, the eighth of a pixel its glyphs
+/// are drawn at.
+const RISE_STEP: f32 = 0.125;
+/// A syllable held this long, in seconds, starts to glow, and one held `GLOW_LONG` glows fully.
+/// The strength grows evenly in between.
+const GLOW_SHORT: f32 = 0.6;
+const GLOW_LONG: f32 = 1.2;
+/// How strong the glow of a syllable held `GLOW_LONG` is.
+const GLOW: f32 = 0.25;
+/// How soft that glow is, relative to the verse size.
+const GLOW_BLUR: f32 = 0.14;
+/// The softest the glow gets however small the verse is, so the side panel's smaller text still
+/// shows a halo past the edges of its letters.
+const GLOW_BLUR_LEAST: Pixels = px(4.);
+/// A syllable held this long, in seconds, brightens over the first half of its hold up to
+/// `GLOW_MOST`.
+const GLOW_LONGEST: f32 = 2.2;
+const GLOW_MOST: f32 = 0.35;
+/// How see-through a glowing letter turns at `GLOW_MOST`, so its glow shows through it the way
+/// it does in Apple Music while its outline stays sharp.
+const GLOW_SEE: f32 = 0.12;
+/// The finest step, in pixels, the font size of a swollen letter or of a verse growing into the
+/// lead moves by. Each step is drawn as text of its own, so a coarser step keeps fewer glyphs in
+/// the atlas.
+const SIZE_STEP: f32 = 0.125;
+/// How long, in seconds, a glow takes to fade out once its syllable ends. A short syllable takes
+/// at most a third of its length.
+const GLOW_FADE: f32 = 0.4;
+/// A syllable held this long, in seconds, starts to swell, and one held `SWELL_LONG` swells
+/// fully. Shorter syllables keep their size.
+const SWELL_SHORT: f32 = 1.5;
+const SWELL_LONG: f32 = 2.5;
+/// How much larger a fully swollen letter grows.
+const SWELL: f32 = 0.1;
+/// How far, relative to the verse size, a swollen word inside its row may reach past either of
+/// its ends, so a long word grows less and never closes the space to its neighbours.
+const SWELL_ROOM: f32 = 0.1;
+/// How far below the middle of its line a letter's baseline sits, relative to the verse size. A
+/// swollen letter grows up from its baseline.
+const BASELINE: f32 = 0.35;
+/// How long, in seconds, a swollen letter takes to settle back once its syllable ends.
+const SWELL_SETTLE: f32 = 0.7;
+/// How much of its syllable a swollen letter takes to grow.
+const SWELL_GROW: f32 = 0.5;
+/// How far into its syllable the last letter starts to grow, after the first. The letters'
+/// growth overlaps so much that neighbours only ever differ a little in size.
+const SWELL_SPREAD: f32 = 0.35;
+/// How long, in seconds, the last letter of a swollen syllable waits after the first before it
+/// settles back.
+const SWELL_WAVE: f32 = 0.15;
+/// How much faster than its song's usual pace the karaoke fill may run. A word timed faster
+/// than this, often by a slip in the timings, is spread into the words after it instead of
+/// flashing past.
+const PACE_HEADROOM: f32 = 2.;
+/// The pace limit never drops below this many letters a second, so a slow ballad still fills a
+/// quick word at a natural speed.
+const PACE_LEAST: f32 = 10.;
+/// The furthest the fill may fall behind the singing while it keeps to the pace limit. A word
+/// that would need more runs faster instead.
+const PACE_LAG: std::time::Duration = std::time::Duration::from_millis(400);
+/// How far past the ends of a karaoke row its outer slices reach, relative to the verse size, so
+/// a glyph hanging over the start or end of the row is never clipped.
+const SLICE_BLEED: f32 = 0.5;
 // what a lane row actually takes, plus the gaps between lanes
 const LANE_GAP_REM: f32 = 0.25;
 const LANE_SLACK: f32 = 0.25;
@@ -137,9 +215,31 @@ struct Sung {
     lane: Pixels,
     scripts: Option<RomanizationScripts>,
     theme: ui::Theme,
+    /// The colour of the sung letters, which are drawn over the line's own letters. It fades
+    /// out rather than towards the line's colour, so a finished line looks like every other.
     karaoke_tint: gpui::Hsla,
-    lift: f32,
-    from: gpui::Point<f32>,
+    /// How far a fully risen letter stands above its line. It holds while the verse is sung and
+    /// eases back to nothing once the verse is left behind.
+    rise: Pixels,
+    /// How many `RISE_STEP` steps `rise` spans, which rising letters are rounded to.
+    rise_steps: f32,
+    /// Whether long held syllables swell. It holds for a worded line with animations on, also
+    /// while the line settles after it is left, so a swollen letter shrinks back on its own time.
+    swell: bool,
+    /// Whether the verse is drawn off the pixel grid and unhinted even where it stands still. A
+    /// worded verse with animations on always is, since its words leave the grid as they rise,
+    /// and a hinted word would change its look the moment the fill reaches it.
+    off_grid: bool,
+    /// Whether long held syllables glow, which only reads on light text with effects on.
+    glow: bool,
+    /// The most letters a second the karaoke fill may run through, worked out from the whole song.
+    pace: f32,
+    /// The size the verse is drawn at as a share of the size its rows were measured at. A verse
+    /// not being led is drawn smaller than the active size its rows are measured for.
+    fit: f32,
+    /// The size the verse text is drawn at. A swollen word is drawn larger than this and scaled
+    /// back down.
+    size: Pixels,
     /// Whether the lyrics mostly read right to left, which puts the lead voice on the right.
     mirrored: bool,
 }
@@ -164,8 +264,10 @@ struct RowLook {
     drop_line: Option<Edge>,
     /// Whether the row is a song someone queued by hand, which names who did when it is known.
     queued: bool,
-    /// Whether the row is on another device's queue, which this app shows but cannot change.
+    /// Whether the row is on another device, where local queue editing is disabled.
     remote: bool,
+    /// Whether the provider mixed the song in as a recommendation.
+    recommended: bool,
 }
 
 /// What a drop onto the queue carried: drag within the app, or files from another program.
@@ -180,7 +282,16 @@ struct Credit {
     source: &'static str,
     writers: Vec<String>,
     language: i18n::Language,
-    lines: (SharedString, Option<SharedString>),
+    lines: CreditLines,
+}
+
+/// The lines of a sheet's credit: its source, the address that line opens when the source asks
+/// for a link back, and its writers when named.
+#[derive(Clone)]
+struct CreditLines {
+    from: SharedString,
+    link: Option<&'static str>,
+    by: Option<SharedString>,
 }
 
 /// What the height of a settled lyrics row depends on besides its own words. A row off screen is
@@ -228,7 +339,7 @@ pub(crate) struct Aside {
     nudges: u64,
     pinned: bool,
     nudged: Option<std::time::Instant>,
-    verse_of: Option<String>,
+    verse_of: Option<TrackId>,
     verse_take: u64,
     placing: bool,
     /// The verse the sheet was last put on without a glide, and the offset it was put at. While
@@ -238,19 +349,29 @@ pub(crate) struct Aside {
     put: Option<(usize, Pixels)>,
     /// When the verses were last followed, which tells a sheet that was off screen for a while.
     drawn: std::time::Instant,
+    /// How far the reader scrolled a plain sheet away from where the song puts it, which it
+    /// keeps while it goes on scrolling at the song's pace.
+    plain_shift: Pixels,
+    /// Where a plain sheet scrolling with the song stood last frame, so a move between frames
+    /// tells the reader's scroll apart from the sheet's own.
+    plain_at: Option<Pixels>,
     context_menu: Option<ContextMenuState>,
     track_menu: ItemMenu,
     drop_gap: Option<usize>,
+    /// The queue row being dragged, kept so a release outside the panel can remove it.
+    dragged_queue: Option<(Spot, DraggedPin)>,
     scroll: UniformListScrollHandle,
     scrollbar: Entity<Scrollbar>,
     past_len: usize,
     /// The id of the steered device's track the list was last pinned for, or `None` over this
     /// app's own queue. A change pins the now-playing row again.
-    queue_track: Option<String>,
+    queue_track: Option<music::TrackId>,
     anchor: bool,
     /// The last pin while it has not landed yet, cleared once it does.
     queue_pin: Option<Pinned>,
     titled: bool,
+    /// How far above the panel's bottom its scrollbars end, clear of the fullscreen corner.
+    bar_clearance: Pixels,
     aiming: bool,
     rested: Option<Pixels>,
     since: std::time::Instant,
@@ -267,6 +388,9 @@ pub(crate) struct Aside {
     lyrics_wrap_width: Option<Pixels>,
     lyrics_wrap_size: Option<Pixels>,
     lyrics_wraps: HashMap<usize, Wrapped>,
+    /// The fastest the karaoke fill may run through the shown lyrics, kept with the line count and
+    /// last line start of the sheet it was worked out for.
+    pace: Option<(usize, std::time::Duration, f32)>,
     lane_rooms: HashMap<usize, Pixels>,
     seen: Pixels,
     /// Whether the rows took new heights last frame, when the hold moved the scroll to keep the
@@ -289,11 +413,26 @@ pub(crate) struct Aside {
     /// Set once the sheet has been laid out, and taken by the next render, so rows are only stood
     /// in for while the bounds the scroll handle holds are the last frame's.
     laid: Rc<Cell<bool>>,
+    /// What the render could not measure, which the layout of its frame asks another frame for.
+    remeasure: Rc<Remeasure>,
+    /// Whether the panel is drawn anywhere. A hidden one leaves the position, playback and the
+    /// lyrics alone, and draws once as it shows again to catch up with them.
+    shown: bool,
     sheet_layout: Option<SheetLayout>,
     /// Which rows this frame drew with nothing about them in motion, by row.
     settled: Vec<bool>,
     /// The same for the frame before, which the scroll handle's bounds describe.
     was_settled: Vec<bool>,
+}
+
+/// What a render of the panel found it could not measure yet, which the layout of the same frame
+/// answers by asking for one more, a few times in a row at most.
+#[derive(Default)]
+struct Remeasure {
+    /// Set by a render that found a list without bounds, and taken by the layout after it.
+    wanted: Cell<bool>,
+    /// How many frames in a row were asked for, cleared by a render that measured everything.
+    asked: Cell<u8>,
 }
 
 impl Aside {
@@ -313,25 +452,39 @@ impl Aside {
                 this.track_menu.reset(cx);
                 this.context_menu = None;
             }
-            cx.notify();
+            this.redraw(cx);
         })
         .detach();
-        cx.observe(&playback, |_, _, cx| cx.notify()).detach();
-        // the lyrics follow the position as it moves
+        cx.observe(&playback, |this, _, cx| this.redraw(cx))
+            .detach();
+        // only the lyrics follow the position as it moves
         let ticks = playback.read(cx).ticks().clone();
-        cx.observe(&ticks, |_, _, cx| cx.notify()).detach();
+        cx.observe(&ticks, |this, _, cx| {
+            if this.tab == SideTab::Lyrics {
+                this.redraw(cx);
+            }
+        })
+        .detach();
         let chrome = Chrome::entity(cx);
-        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
+        cx.observe(&chrome, |this, _, cx| this.redraw(cx)).detach();
 
         let me = cx.entity_id();
         let scroll = UniformListScrollHandle::new();
         let scrollbar =
             cx.new(|_| Scrollbar::new(scroll.0.borrow().base_handle.clone()).watching(me));
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
+        let library = Sonora::global(cx).library.clone();
+        cx.observe(&library, |this, _, cx| {
+            if this.context_menu.is_some() {
+                this.redraw(cx);
+            }
+        })
+        .detach();
         let lyrics = Sonora::global(cx).lyrics.clone();
-        cx.observe(&lyrics, |_, _, cx| cx.notify()).detach();
+        cx.observe(&lyrics, |this, _, cx| this.redraw(cx)).detach();
         let settings = Sonora::global(cx).settings.clone();
-        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |this, _, cx| this.redraw(cx))
+            .detach();
         let verse_bar = cx.new(|_| {
             Scrollbar::new(ScrollHandle::new())
                 .spring(Springs::LYRICS_SCROLL)
@@ -354,9 +507,12 @@ impl Aside {
             placing: false,
             put: None,
             drawn: std::time::Instant::now(),
+            plain_shift: Pixels::ZERO,
+            plain_at: None,
             context_menu: None,
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             drop_gap: None,
+            dragged_queue: None,
             scroll,
             scrollbar,
             past_len: 0,
@@ -364,6 +520,7 @@ impl Aside {
             anchor: true,
             queue_pin: None,
             titled: true,
+            bar_clearance: Pixels::ZERO,
             aiming: false,
             rested: None,
             since: std::time::Instant::now(),
@@ -380,6 +537,7 @@ impl Aside {
             lyrics_wrap_width: None,
             lyrics_wrap_size: None,
             lyrics_wraps: HashMap::new(),
+            pace: None,
             lane_rooms: HashMap::new(),
             seen: px(0.),
             reflowed: false,
@@ -398,6 +556,8 @@ impl Aside {
             resolving: false,
             credit: None,
             laid: Rc::new(Cell::new(false)),
+            remeasure: Rc::default(),
+            shown: true,
             sheet_layout: None,
             settled: Vec::new(),
             was_settled: Vec::new(),
@@ -406,6 +566,35 @@ impl Aside {
 
     pub(crate) fn strip(&mut self) {
         self.titled = false;
+    }
+
+    /// Says whether the panel is drawn anywhere. A hidden one stops redrawing as the position,
+    /// playback and the lyrics move, and draws as it shows again to catch up with them.
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if shown {
+            self.remeasure.asked.set(0);
+            cx.notify();
+        }
+    }
+
+    /// Draws the panel again for something it shows, but only while it is drawn anywhere.
+    fn redraw(&mut self, cx: &mut Context<Self>) {
+        if self.shown {
+            cx.notify();
+        }
+    }
+
+    /// Ends the panel's scrollbars `clearance` above its bottom, so they stop short of a control
+    /// floating over its foot. The rows and verses keep their place.
+    pub(crate) fn set_bar_clearance(&mut self, clearance: Pixels, cx: &mut Context<Self>) {
+        if self.bar_clearance != clearance {
+            self.bar_clearance = clearance;
+            cx.notify();
+        }
     }
 
     /// Whether a track menu is open over the panel, which keeps the fullscreen chrome awake.
@@ -518,7 +707,9 @@ impl Aside {
         }
     }
 
-    fn sweep_karaoke(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Asks for the next frame of something that moves on its own, the karaoke sweep or a plain
+    /// sheet scrolling with the song.
+    fn keep_moving(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.sweeping.is_some() {
             return;
         }
@@ -526,6 +717,12 @@ impl Aside {
             true => None,
             false => self.settings.read(cx).saver().interval(),
         };
+        // Rising letters and a plain sheet move a pixel or two over a second, which only reads as
+        // smooth on every frame the display draws. A timer of its own beats against the display and stutters.
+        if saved.is_none() && ui::motion::animates(cx) {
+            window.request_animation_frame();
+            return;
+        }
         let interval = KARAOKE_FRAME.max(saved.unwrap_or_default());
         let wait = interval.saturating_sub(self.swept_frame.elapsed());
         self.sweeping = Some(cx.spawn(async move |this, cx| {
@@ -565,6 +762,23 @@ impl Aside {
         self.sheet_layout = None;
         self.settled.clear();
         self.was_settled.clear();
+    }
+
+    /// The fastest the karaoke fill may run through `lines`, in letters a second, worked out once
+    /// for each sheet.
+    fn song_pace(&mut self, lines: &[music::LyricsLine]) -> f32 {
+        let key = (
+            lines.len(),
+            lines.last().map(|line| line.start).unwrap_or_default(),
+        );
+        if let Some((count, last, pace)) = self.pace
+            && (count, last) == key
+        {
+            return pace;
+        }
+        let pace = pace_limit(lines);
+        self.pace = Some((key.0, key.1, pace));
+        pace
     }
 
     // the panel took the wheel
@@ -729,6 +943,29 @@ impl Aside {
         cx.notify();
     }
 
+    /// Removes the dragged row only if it was released past the panel, away from any place that
+    /// takes it, and still names the same occurrence in Sonora's queue.
+    fn remove_dragged(&mut self, cx: &mut Context<Self>) {
+        let Some((spot, dragged)) = self.dragged_queue.take() else {
+            return;
+        };
+        if !cx.has_active_drag() || !dragged.discards() {
+            return;
+        }
+        let queue = self.queue.read(cx);
+        if queue.revision() != spot.revision {
+            return;
+        }
+        let Some(uid) = queue
+            .uid(QueuePosition::Upcoming(spot.index))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.playback
+            .update(cx, |playback, cx| playback.remove_queued(&uid, cx));
+    }
+
     fn dismiss_menu(&mut self, cx: &mut Context<Self>) {
         self.track_menu.reset(cx);
         self.context_menu = None;
@@ -740,7 +977,7 @@ impl Aside {
         index: usize,
         position: QueuePosition,
         queue_revision: u64,
-        look: RowLook,
+        (look, listing): (RowLook, &state::QueueView),
         (place, total): (usize, usize),
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -749,15 +986,15 @@ impl Aside {
             drop_line,
             queued,
             remote,
+            recommended,
         } = look;
         let theme = *cx.theme();
         let queue_index = position.upcoming().filter(|_| !remote);
-        let uid = Sonora::global(cx)
-            .queue
-            .read(cx)
-            .uid(position)
-            .map(str::to_owned);
+        let uid = listing.uid(position, cx);
+        let remote_pick = listing.remote_pick(position, cx);
         let play_uid = uid.clone();
+        let press_pick = remote_pick.clone();
+        let can_pick_remote = remote_pick.is_some();
         let press_uid = uid.clone();
         let current = position == QueuePosition::Current;
         let title = match position {
@@ -765,6 +1002,7 @@ impl Aside {
             QueuePosition::Current => theme.primary,
             QueuePosition::Upcoming(_) => theme.foreground,
         };
+        let station = ListenMode::of(Some(&track)).live();
         let pin = track.pin();
         let menu_track = track.clone();
         // A queue entry keeps its uid while it moves, so its nodes stay put for screen readers.
@@ -775,51 +1013,66 @@ impl Aside {
             (None, _) => index.to_string(),
         };
         let added = track
+            .meta
             .added_by
             .as_deref()
             .filter(|added| queued && !added.name.is_empty() && added.name != added.id);
-        let about = match added {
-            Some(added) => SharedString::from(format!(
+        let mut about = match added {
+            Some(added) => format!(
                 "{}, {}",
                 track.artists,
                 t!("queue-added-by", name = added.name.as_str())
-            )),
-            None => SharedString::from(track.artists.clone()),
+            ),
+            None => track.artists.to_string(),
         };
+        if recommended {
+            about = format!("{about}, {}", t!("queue-recommended"));
+        }
+        let about = SharedString::from(about);
 
         let card = Card::new(
             SharedString::from(format!("queue-track-{key}")),
             SharedString::from(track.name.clone()),
         )
         .aria_description(about)
-        .cover(track.cover.clone())
-        .bare_meta(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .min_w_0()
-                .child(
-                    crate::shared::cells::artist_links(
-                        SharedString::from(format!("queue-track-artist-{key}")),
-                        track.artist_refs.clone(),
-                        track.artists.clone(),
-                        theme.muted_foreground,
+        .cover(track.cover.as_deref().map(str::to_owned))
+        // A row with nothing under its title, as a radio station's is, keeps it centred
+        .when(!track.artists.is_empty() || added.is_some(), |card| {
+            card.bare_meta(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        crate::shared::cells::artist_links(
+                            SharedString::from(format!("queue-track-artist-{key}")),
+                            &track.artist_refs,
+                            track.artists.clone(),
+                            theme.muted_foreground,
+                        )
+                        .text_size(theme.text(Text::Small))
+                        .truncate(),
                     )
-                    .text_size(theme.text(Text::Small))
-                    .truncate(),
-                )
-                .when_some(added, |this, added| this.child(adder(added, &theme))),
-        )
+                    .when_some(added, |this, added| this.child(adder(added, &theme))),
+            )
+        })
         .tint(title)
         .when(track.explicit, Card::explicit)
-        .when(!remote || current, |card| {
+        .when(recommended, Card::recommended)
+        .when(station, |card| card.fallback("icons/radio.svg").stops())
+        .when(!remote || current || can_pick_remote, |card| {
             card.play(
                 playing,
                 cx.listener(move |this, _, _, cx| {
                     this.playback
                         .update(cx, |playback, cx| match (remote, play_uid.as_deref()) {
-                            (true, _) => playback.toggle_play(cx),
+                            (true, _) if current => playback.toggle_play(cx),
+                            (true, _) => {
+                                if let Some(pick) = &remote_pick {
+                                    playback.jump_remote_queue(pick, cx);
+                                }
+                            }
                             (false, Some(uid)) => playback.play_queue(uid, cx),
                             _ => {}
                         });
@@ -835,16 +1088,19 @@ impl Aside {
             });
             cx.notify();
         }))
-        .when(!remote && !current, |card| {
+        .when(!current && (!remote || press_pick.is_some()), |card| {
             card.press(cx.listener(move |this, _, _, cx| {
-                if let Some(uid) = press_uid.as_deref() {
+                if let Some(pick) = &press_pick {
+                    this.playback
+                        .update(cx, |playback, cx| playback.jump_remote_queue(pick, cx));
+                } else if let Some(uid) = press_uid.as_deref() {
                     this.playback
                         .update(cx, |playback, cx| playback.play_queue(uid, cx));
                 }
             }))
         })
         .when(queue_index.is_some(), |card| {
-            card.action(
+            card.collapsed_action(
                 Button::new(SharedString::from(format!("remove-queued-track-{key}")))
                     .ghost()
                     .small()
@@ -927,9 +1183,11 @@ impl Aside {
             .justify_between()
             .gap_2()
             .h(snapped(theme.metrics.header, window))
-            .px_2()
+            // The title starts where the section labels under it do.
+            .pl_4()
+            .pr_2()
             .when(self.titled, |this| {
-                this.border_b_1().border_color(theme.border).child(eyebrow(
+                this.child(eyebrow(
                     match self.tab {
                         SideTab::Queue => t!("queue-title"),
                         SideTab::Lyrics => t!("lyrics-title"),
@@ -947,9 +1205,15 @@ impl Aside {
                         .flex()
                         .items_center()
                         .gap_1()
-                        // Only where a station exists to keep the queue going.
+                        // Only where a station exists to keep the queue going, and never under
+                        // an internet radio station, which has no end for it to follow.
                         .when(
-                            Sonora::global(cx).session.read(cx).capabilities().radio,
+                            Sonora::global(cx)
+                                .session
+                                .read(cx)
+                                .features_of(Shelf::Streaming)
+                                .has::<dyn Radio>()
+                                && !self.playback.read(cx).listen_mode().live(),
                             |this| {
                                 this.child(
                                     Button::new("toggle-radio")
@@ -957,11 +1221,14 @@ impl Aside {
                                         .small()
                                         .icon("icons/radio.svg")
                                         .tooltip("queue-radio")
-                                        .aria_toggled(Toggled::from(self.playback.read(cx).radio()))
+                                        .aria_toggled(Toggled::from(
+                                            self.playback.read(cx).suggesting(),
+                                        ))
                                         .tint(match self.playback.read(cx).radio() {
                                             true => theme.primary,
                                             false => theme.muted_foreground,
                                         })
+                                        .disabled(!self.playback.read(cx).suggestions_allowed())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.playback.update(cx, |playback, cx| {
                                                 playback.toggle_radio(cx)
@@ -1046,14 +1313,11 @@ impl Aside {
             .collect()
     }
 
-    /// Keeps floating controls above the workspace player bar and the strip over it, or above
-    /// the fullscreen transport.
+    /// Places floating controls the way every sidebar does in the workspace, or above the
+    /// fullscreen transport.
     fn raised(&self, perch: Div, cx: &App) -> Div {
         match self.titled {
-            true => match self.bottom(cx) > Pixels::ZERO {
-                true => perch.bottom(self.bottom(cx) + cx.theme().metrics.pad * 1.5),
-                false => perch,
-            },
+            true => Chrome::sidebar_perch(perch, cx),
             false => perch.bottom_16(),
         }
     }
@@ -1064,6 +1328,19 @@ impl Aside {
             true => Chrome::bottom(cx),
             false => Pixels::ZERO,
         }
+    }
+
+    /// The part of the sheet's `view` above the player bar, which is where the sung line is
+    /// pinned, so a translucent bar the sheet runs under does not lower the verses. It goes by
+    /// where the bar stands rather than by `Chrome::bottom`, since `view` is last frame's layout
+    /// and the two would disagree for a frame after the bar turns translucent.
+    fn shown(&self, mut view: Bounds<Pixels>, window: &Window, cx: &App) -> Bounds<Pixels> {
+        if !self.titled {
+            return view;
+        }
+        let foot = window.viewport_size().height - PlayerBar::height(window, cx);
+        view.size.height = (view.bottom().min(foot) - view.top()).max(Pixels::ZERO);
+        view
     }
 
     fn verses(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1102,8 +1379,8 @@ impl Aside {
                 });
             }
         }
-        let following = (self.verse_of.as_deref() != lyrics.following())
-            .then(|| lyrics.following().map(str::to_owned));
+        let following =
+            (self.verse_of.as_ref() != lyrics.following()).then(|| lyrics.following().cloned());
         let take = lyrics.revision();
         let (karaoke_lyrics, romanization_scripts) = {
             let settings = self.settings.read(cx);
@@ -1124,6 +1401,10 @@ impl Aside {
             false => self.settings.read(cx).fullscreen_lyrics_scale(),
         } * frame_scale;
         let (verse, lane_size) = verse_sizes(self.titled, scale, &theme);
+        let pace = match &lines {
+            Some(lines) => self.song_pace(lines),
+            None => f32::INFINITY,
+        };
         let line_height = active_verse_size(verse) * ui::LEADING;
         let phrase_gap = verse_gap(verse);
         let sung = Sung {
@@ -1132,8 +1413,14 @@ impl Aside {
             scripts: romanization_scripts,
             theme,
             karaoke_tint: theme.foreground,
-            lift: 1.,
-            from: gpui::point(0., 0.5),
+            rise: px(0.),
+            rise_steps: 1.,
+            swell: false,
+            off_grid: false,
+            glow: effects() && theme.foreground.l > 0.5,
+            pace,
+            fit: 1.,
+            size: active_verse_size(verse),
             mirrored,
         };
 
@@ -1177,6 +1464,19 @@ impl Aside {
                 }
             };
             self.pin_verse(focus, window, cx);
+        }
+        let plain = state == LyricsState::Ready
+            && matches!(
+                self.lyrics.read(cx).current().map(|hit| &hit.lyrics),
+                Some(music::Lyrics::Plain { .. })
+            );
+        match plain && self.settings.read(cx).scroll_plain_lyrics() {
+            true => self.scroll_plain(position, singing, window, cx),
+            false if lines.is_none() => {
+                self.anchor_verse();
+                self.nudges = self.verse_bar.read(cx).nudges();
+            }
+            false => {}
         }
 
         let verse_pad = verse * VERSE_SIDE_PADDING;
@@ -1239,7 +1539,7 @@ impl Aside {
                             && primary_karaoke_visible(line, Some(index) == active_line, position)
                     })
                 {
-                    self.sweep_karaoke(window, cx);
+                    self.keep_moving(window, cx);
                 }
                 if self.previous_active_line != active_line {
                     if self.previous_active_line.is_some() {
@@ -1265,9 +1565,12 @@ impl Aside {
                     true => self.sink_progress(window),
                     false => 1.,
                 };
-                let view = scroll.bounds();
+                // rows are kept and hazed down to the sheet's own foot, under a translucent bar too,
+                // while the sung line is pinned within the part above it
+                let full = scroll.bounds().size.height;
+                let view = self.shown(scroll.bounds(), window, cx);
                 if hazing && scroll.bounds_for_item(0).is_none() {
-                    window.request_animation_frame();
+                    self.remeasure.wanted.set(true);
                 }
                 let mut rendered = Vec::with_capacity(lyric_row_count(lines) + 1);
 
@@ -1386,8 +1689,8 @@ impl Aside {
                         .then(|| viewport_place(&scroll, row, view, translation))
                         .flatten()
                         .filter(|place| {
-                            place.top + place.height < -view.size.height * SPARE_MARGIN
-                                || place.top > view.size.height * (1. + SPARE_MARGIN)
+                            place.top + place.height < -full * SPARE_MARGIN
+                                || place.top > full * (1. + SPARE_MARGIN)
                         });
                     self.settled.push(settled);
                     if let Some(place) = spared {
@@ -1417,13 +1720,40 @@ impl Aside {
                         animations && active && self.arrived.elapsed() < Motion::Base.span();
                     let shrinking = dimming.is_some();
                     let active_size = active_verse_size(verse);
-                    let small = verse / active_size;
-                    let big = active_size / verse;
-                    // both ways land on 1
-                    let lift = match (growing, shrinking) {
-                        (true, _) => small + (1. - small) * ramp(self.arrived, window),
-                        (_, true) => big - (big - 1.) * ramp(self.departed, window),
-                        _ => 1.,
+                    // A verse growing into the lead or shrinking out of it is drawn as text at
+                    // each size in between rather than scaled as a layer, which would soften it
+                    // and then snap sharp once the layer is gone. Both ways land on the exact
+                    // size the verse rests at.
+                    let size = match (growing, shrinking && !active) {
+                        (true, _) => {
+                            verse + stepped_size((active_size - verse) * ramp(self.arrived, window))
+                        }
+                        (_, true) => {
+                            verse
+                                + stepped_size(
+                                    (active_size - verse) * (1. - ramp(self.departed, window)),
+                                )
+                        }
+                        _ if active => active_size,
+                        _ => verse,
+                    };
+                    // A risen letter keeps its height until the verse is left behind or its last
+                    // word has rung out, whichever comes later, and then settles with the line.
+                    let rung_out = own_sung_end(line).map_or(1., |end| {
+                        progress_between(end, end + Motion::Control.span(), position)
+                    });
+                    let leaving = match shrinking {
+                        true => 1. - ramp(self.departed, window),
+                        false => 0.,
+                    };
+                    let settle = match active {
+                        true => 1.,
+                        false => (1. - ease_out_cubic(rung_out)).max(leaving),
+                    };
+                    let sung_through = own_sung_end(line).is_some_and(|end| position >= end);
+                    let rise = match animations && worded && (primary_karaoke || sung_through) {
+                        true => letter_rise(verse, window.scale_factor()) * settle,
+                        false => px(0.),
                     };
                     let paint = match (growing, shrinking) {
                         (true, _) => mix(shade(false), tint, ramp(self.arrived, window)),
@@ -1431,16 +1761,15 @@ impl Aside {
                         _ => tint,
                     };
                     let sung = Sung {
-                        karaoke_tint: mix(
-                            theme.foreground,
-                            tint,
-                            primary_karaoke_fade(line, active, position),
-                        ),
-                        lift,
-                        from: match hugs_end(line.voice, sung.mirrored) {
-                            true => gpui::point(1., 0.5),
-                            false => gpui::point(0., 0.5),
-                        },
+                        karaoke_tint: karaoke_tint(line, active, position, &theme),
+                        rise,
+                        swell: animations && worded,
+                        off_grid: animations && worded,
+                        fit: size / active_size,
+                        size,
+                        rise_steps: (rise.as_f32() * window.scale_factor() / RISE_STEP)
+                            .ceil()
+                            .max(1.),
                         ..sung
                     };
 
@@ -1618,12 +1947,9 @@ impl Aside {
                             soft if soft > HAZE_LEAST => this.blur(soft),
                             _ => this,
                         });
-                    let verse_line = match (growing, shrinking, active) {
-                        (_, true, false) => verse_line.text_color(paint),
-                        (true, _, _) | (_, _, true) => {
-                            verse_line.text_size(active_size).text_color(paint)
-                        }
-                        _ => verse_line,
+                    let verse_line = match growing || shrinking || active {
+                        true => verse_line.text_size(size).text_color(paint),
+                        false => verse_line,
                     };
                     rendered.push(adrift(verse_line, translation, traded, window));
                 }
@@ -1712,7 +2038,7 @@ impl Aside {
             (None, LyricsState::Idle) => vec![empty("lyrics-idle", cx)],
             (None, LyricsState::Loading) => vec![empty("lyrics-loading", cx)],
             (None, LyricsState::Instrumental) => {
-                vec![wordless("lyrics-instrumental", "icons/guitar.svg")]
+                vec![wordless("lyrics-instrumental", "icons/audio-lines.svg")]
             }
             (None, LyricsState::Missing) => {
                 vec![wordless("lyrics-missing", "icons/mic-off.svg")]
@@ -1727,7 +2053,8 @@ impl Aside {
 
         if state == LyricsState::Ready
             && shown
-            && let Some((from, by)) = self.credit.as_ref().map(|credit| credit.lines.clone())
+            && let Some(CreditLines { from, link, by }) =
+                self.credit.as_ref().map(|credit| credit.lines.clone())
         {
             let credit = body.len();
             let along = viewport_along(&scroll, credit, scroll.bounds(), drag.downward);
@@ -1745,7 +2072,19 @@ impl Aside {
                 .flex_col()
                 .text_size(theme.text(Text::Small))
                 .text_color(quiet(&theme))
-                .child(ui::spoken("lyrics-credit-source", from))
+                .child(match link {
+                    Some(url) => div()
+                        .id("lyrics-credit-link")
+                        .role(Role::Link)
+                        .aria_label(from.clone())
+                        .self_start()
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                        .child(from)
+                        .into_any_element(),
+                    None => ui::spoken("lyrics-credit-source", from).into_any_element(),
+                })
                 .children(by.map(|by| ui::spoken("lyrics-credit-writers", by)));
             body.push(adrift(note, translation, false, window));
         }
@@ -1766,6 +2105,7 @@ impl Aside {
             .keep(kept)
             .reflowed(rewrapped)
             .bottom_inset(self.bottom(cx))
+            .bar_bottom(self.bar_clearance)
             .when(lines.is_some(), Scroller::manual_presentation)
             .when(lines.is_some(), |this| {
                 this.capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
@@ -1811,6 +2151,25 @@ impl Aside {
         }
     }
 
+    /// An empty element over the whole panel that, once its frame is laid out with room for the
+    /// panel, asks for one more frame to measure what the render could not. It asks at most
+    /// `REMEASURE` frames in a row, and none for a panel laid out with no room at all.
+    fn remeasurer(&self) -> impl IntoElement {
+        let remeasure = self.remeasure.clone();
+        canvas(
+            move |bounds, window, _| {
+                let asked = remeasure.asked.get();
+                if remeasure.wanted.take() && !bounds.is_empty() && asked < REMEASURE {
+                    remeasure.asked.set(asked + 1);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// An empty element that marks the sheet as laid out once the frame it renders in has been.
     fn witness(&self) -> impl IntoElement {
         let laid = self.laid.clone();
@@ -1821,9 +2180,9 @@ impl Aside {
 
     fn verse_slack(&self, count: usize, window: &Window, cx: &App) -> (Pixels, Pixels) {
         let scroll = self.verse_bar.read(cx).scroll().clone();
-        let view = scroll.bounds().size.height;
+        let view = self.shown(scroll.bounds(), window, cx).size.height;
         if view <= px(0.) {
-            window.request_animation_frame();
+            self.remeasure.wanted.set(true);
             return (px(REST), px(REST));
         }
         let tail = count
@@ -1843,6 +2202,71 @@ impl Aside {
         self.rested = None;
         self.followed = None;
         self.nudged = None;
+        self.plain_shift = Pixels::ZERO;
+        self.plain_at = None;
+    }
+
+    /// Scrolls a plain sheet along with the song, so its end comes into view `PLAIN_TAIL` before
+    /// the song ends. A reader who scrolls it moves it off that place, and it goes on at the same
+    /// pace from where they left it until the follow button brings it back.
+    fn scroll_plain(
+        &mut self,
+        position: std::time::Duration,
+        singing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, total) = self.playback.read(cx).shown_time(cx);
+        let (nudges, gliding, scroll) = {
+            let bar = self.verse_bar.read(cx);
+            (bar.nudges(), bar.gliding(), bar.scroll().clone())
+        };
+        // A new sheet is laid out only after this frame, so its reach is read again on the next.
+        if self.plain_at.is_none() {
+            window.request_animation_frame();
+        }
+        let reach = scroll.max_offset().y;
+        if reach <= Pixels::ZERO || total.is_zero() {
+            self.nudges = nudges;
+            self.plain_at = Some(Pixels::ZERO);
+            return;
+        }
+        let span = total.saturating_sub(PLAIN_TAIL);
+        let along = match span.is_zero() {
+            true => 1.,
+            false => (position.as_secs_f32() / span.as_secs_f32()).min(1.),
+        };
+        if singing && along < 1. {
+            self.keep_moving(window, cx);
+        }
+        let at = -scroll.offset().y;
+        let due = reach * along;
+        let stirred = self.nudges != nudges;
+        self.nudges = nudges;
+        // A wheel glide goes on moving the sheet for a while after the last nudge.
+        let moved = !self.pinned
+            && (gliding
+                || self
+                    .plain_at
+                    .is_some_and(|was| f32::from(at - was).abs() > PLAIN_REST));
+        if stirred || moved {
+            self.pinned = false;
+            self.plain_shift = at - due;
+            self.plain_at = Some(at);
+            return;
+        }
+        let goal = snapped((due + self.plain_shift).clamp(Pixels::ZERO, reach), window);
+        let gap = f32::from(goal - at).abs();
+        let glide = self.pinned
+            && gap > PLAIN_STEP
+            && px(gap) < scroll.bounds().size.height
+            && !cx.reduce_motion();
+        self.verse_bar.update(cx, |bar, _| match glide {
+            true => bar.aim(-goal, window),
+            false if gap > 0. => bar.place(-goal),
+            false => {}
+        });
+        self.plain_at = Some(goal);
     }
 
     /// Seeks to a verse and holds the panel on the row it was asked for. The
@@ -1915,7 +2339,7 @@ impl Aside {
         else {
             return;
         };
-        let view = scroll.bounds();
+        let view = self.shown(scroll.bounds(), window, cx);
         // Preserve the fractional target. Spring scrolls are presented by the compositor, so the
         // text never has to walk the raster grid while the layer is settling.
         let goal = anchored_lyrics_offset(
@@ -1959,7 +2383,7 @@ impl Aside {
 
         let handle = self.scroll.0.borrow().base_handle.clone();
         if handle.bounds().size.height <= px(0.) {
-            window.request_animation_frame();
+            self.remeasure.wanted.set(true);
             return;
         }
 
@@ -2037,12 +2461,15 @@ impl Aside {
         origin: &state::Origin,
         cx: &App,
     ) -> Option<(SharedString, Destination)> {
-        let id = SharedString::from(origin.id.clone());
+        let id = SharedString::from(origin.id.text());
         let place = match origin.whence {
             Whence::Album => Destination::Album(id),
             Whence::Playlist => Destination::Playlist(id),
             Whence::Artist => Destination::Artist(id),
             Whence::Radio => Destination::Song(id),
+            Whence::CollectionRadio(RadioSeed::Album) => Destination::Album(id),
+            Whence::CollectionRadio(RadioSeed::Playlist) => Destination::Playlist(id),
+            Whence::CollectionRadio(RadioSeed::Artist) => Destination::Artist(id),
             Whence::Saved | Whence::Local => Destination::Library(LibraryTab::Songs),
         };
         let name = match origin.whence {
@@ -2051,7 +2478,9 @@ impl Aside {
                 Shape::Catalog(_) => t!("nav-songs"),
             },
             Whence::Local => t!("nav-local"),
-            Whence::Radio => t!("queue-from-radio", name = origin.name.as_deref()?),
+            Whence::Radio | Whence::CollectionRadio(_) => {
+                t!("queue-from-radio", name = origin.name.as_deref()?)
+            }
             Whence::Album | Whence::Playlist | Whence::Artist => origin.name.clone()?,
         };
 
@@ -2124,10 +2553,19 @@ impl Aside {
                             drop_line,
                             queued: sections.kind(position) == Some(state::QueueKind::Queued),
                             remote,
+                            recommended: listing.recommended(position, cx),
                         };
                         let place = track_place(&sections, position);
-                        Self::row(track, index, position, revision, look, place, cx)
-                            .into_any_element()
+                        Self::row(
+                            track,
+                            index,
+                            position,
+                            revision,
+                            (look, &listing),
+                            place,
+                            cx,
+                        )
+                        .into_any_element()
                     }
                 };
                 let rows = range.map(|index| row(index, cx)).collect();
@@ -2142,6 +2580,7 @@ impl Aside {
 
 impl Render for Aside {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.remeasure.wanted.set(false);
         self.scrollbar.read(cx).sync();
         let listing = self.playback.read(cx).shown_queue(cx);
         let sections = listing.sections.clone();
@@ -2149,6 +2588,7 @@ impl Render for Aside {
         let empty = sections.is_empty();
         if !cx.has_active_drag() {
             self.drop_gap = None;
+            self.dragged_queue = None;
         }
 
         if self.past_len != sections.past {
@@ -2169,7 +2609,7 @@ impl Render for Aside {
             self.pin(&sections, window, cx);
         }
 
-        div()
+        let aside = div()
             .id("aside")
             .role(Role::Complementary)
             .aria_label(match self.tab {
@@ -2182,11 +2622,29 @@ impl Render for Aside {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .on_drag_move(cx.listener(|this, _: &DragMoveEvent<DraggedPin>, _, cx| {
-                if this.drop_gap.take().is_some() {
-                    cx.notify();
-                }
-            }))
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<DraggedPin>, _, cx| {
+                    if this.drop_gap.take().is_some() {
+                        cx.notify();
+                    }
+                    let dragged = event.drag(cx);
+                    let spot = dragged.spot(QUEUE).filter(|spot| {
+                        !remote
+                            && this.tab == SideTab::Queue
+                            && this.queue.read(cx).revision() == spot.revision
+                    });
+                    this.dragged_queue = spot.map(|spot| (spot, dragged.clone()));
+                    dragged.mark_discard(
+                        spot.is_some() && !event.bounds.contains(&event.event.position),
+                    );
+                }),
+            )
+            .when(self.tab == SideTab::Queue && !remote, |this| {
+                this.on_mouse_up_out(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.remove_dragged(cx)),
+                )
+            })
             .on_drag_move(
                 cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
                     if this.drop_gap.take().is_some() {
@@ -2232,10 +2690,18 @@ impl Render for Aside {
                             div().flex_1().min_h_0().child(
                                 Scroller::listing("queue-rows", &self.scrollbar)
                                     .bottom_inset(self.bottom(cx))
+                                    .bar_bottom(self.bar_clearance)
                                     .when(effects(), |this| {
                                         let under = match self.titled {
                                             true => Pixels::ZERO,
                                             false => px(FADE * 0.5),
+                                        };
+                                        // Beside a floating island the rows fade out at the foot
+                                        // as the page does. The fullscreen queue keeps its own.
+                                        let island = self.titled && PlayerBar::floating(window, cx);
+                                        let under = match island {
+                                            true => under.max(cx.theme().metrics.inset),
+                                            false => under,
                                         };
                                         let scrolled =
                                             -self.scroll.0.borrow().base_handle.offset().y
@@ -2261,7 +2727,11 @@ impl Render for Aside {
                             .children(self.recall(&sections, window, cx))
                     }),
             )
-            .children(self.menu(cx))
+            .children(self.menu(cx));
+        if !self.remeasure.wanted.get() {
+            self.remeasure.asked.set(0);
+        }
+        aside.child(self.remeasurer())
     }
 }
 
@@ -2298,7 +2768,6 @@ fn track_place(sections: &Sections, position: QueuePosition) -> (usize, usize) {
 
 fn source_link(name: SharedString, to: Destination, cx: &App) -> impl IntoElement {
     let theme = *cx.theme();
-
     div()
         .id("queue-source")
         .role(Role::Link)
@@ -2313,7 +2782,7 @@ fn source_link(name: SharedString, to: Destination, cx: &App) -> impl IntoElemen
         .cursor_pointer()
         .hover(|style| style.underline())
         .link(to)
-        .child(name)
+        .child(ClippedText::new("name", name).perch(Perch::Above))
         .glowed_text(theme.muted_foreground, theme.foreground)
 }
 
@@ -2325,13 +2794,15 @@ fn fixed_lyrics_lane(rows: &[SharedString], voice: Voice, sung: &Sung) -> Div {
         .flex()
         .flex_col()
         .children(rows.iter().map(move |row| {
-            lifted(
+            raised(
                 div()
+                    .relative()
                     .w_full()
                     .whitespace_nowrap()
                     .when(hugs_end(voice, sung.mirrored), |this| this.text_right())
                     .child(row.clone()),
-                sung,
+                sung.rise,
+                sung.off_grid,
             )
         }))
 }
@@ -2359,16 +2830,15 @@ pub(crate) fn verse(
         lane: look.lane,
         scripts: look.scripts,
         theme: *theme,
-        karaoke_tint: mix(
-            theme.foreground,
-            tint,
-            primary_karaoke_fade(line, look.active, position),
-        ),
-        lift: 1.,
-        from: match hugs_end(line.voice, mirrored) {
-            true => gpui::point(1., 0.5),
-            false => gpui::point(0., 0.5),
-        },
+        karaoke_tint: karaoke_tint(line, look.active, position, theme),
+        rise: px(0.),
+        swell: false,
+        off_grid: false,
+        fit: 1.,
+        size: look.size,
+        rise_steps: 1.,
+        glow: false,
+        pace: f32::INFINITY,
         mirrored,
     };
     let primary = match (
@@ -2384,13 +2854,10 @@ pub(crate) fn verse(
             line.voice,
             &sung,
         ),
-        _ => lifted(
-            div()
-                .w_full()
-                .when(hugs_end(line.voice, mirrored), |this| this.text_right())
-                .child(SharedString::from(line.text.clone())),
-            &sung,
-        ),
+        _ => div()
+            .w_full()
+            .when(hugs_end(line.voice, mirrored), |this| this.text_right())
+            .child(SharedString::from(line.text.clone())),
     };
     let active_size = active_verse_size(look.size);
     let haze = match effects() {
@@ -2456,12 +2923,13 @@ fn loose_plan(line: &str, words: &[music::LyricsWord]) -> Wrapped {
     Wrapped {
         rtl: right_to_left(line),
         spans: Vec::new(),
-        evenly: evenly_filled(&fragments, &spoken),
         fragments,
         spoken,
         rows: Vec::new(),
         widths: Vec::new(),
         text: Vec::new(),
+        cells: Vec::new(),
+        letters: Vec::new(),
     }
 }
 
@@ -2476,22 +2944,49 @@ fn karaoke_lane(
 ) -> Div {
     let edge_fade = verse * REVEAL;
     let Wrapped {
-        fragments,
-        spoken,
-        evenly,
-        ..
+        fragments, spoken, ..
     } = plan;
     let windows = (0..words.len())
-        .map(|word| {
-            let (start, end) = karaoke_window(line_start, words, word);
-            (start, end, word + 1 >= words.len())
-        })
+        .map(|word| karaoke_window(line_start, words, word))
         .collect::<Vec<_>>();
-    let sweep = |word: usize| match (windows.get(word), evenly.get(word)) {
-        (Some(&(start, end, _)), Some(true)) => progress_between(start, end, position),
-        (Some(&(start, end, tail)), _) => swept(start, end, position, tail),
-        (None, _) => 0.,
+    let windows = paced(windows, words, sung.pace);
+    let sweep = |word: usize| match windows.get(word) {
+        Some(&(start, end)) => progress_between(start, end, position),
+        None => 0.,
     };
+    // the letters move by spoken unit, which splits a long syllable written without spaces
+    let (units, moments) = spoken_units(plan, &windows);
+    let unit_of = |fragment: usize| units.get(fragment).copied().unwrap_or(fragment);
+    // a word on screen is sung from the start of its first unit to the end of its last, and is
+    // held as long as its longest unit
+    let span_of = |first: usize, last: usize| {
+        let (start, end) = (moments.get(first)?.0, moments.get(last)?.1);
+        let held = moments
+            .get(first..=last)?
+            .iter()
+            .map(|&(start, end)| end.saturating_sub(start))
+            .max()
+            .unwrap_or_default();
+        Some((start, end, held))
+    };
+    let rise_of = |first: usize, last: usize| match span_of(first, last) {
+        Some((start, end, _)) => rising(start, end, position),
+        None => 0.,
+    };
+    let glow_of = |first: usize, last: usize| match span_of(first, last) {
+        Some((start, end, held)) if sung.glow => glowing(start, end, held, position),
+        _ => 0.,
+    };
+    let swells_of = |first: usize, last: usize| {
+        span_of(first, last).is_some_and(|(_, _, held)| held.as_secs_f32() > SWELL_SHORT)
+    };
+    let swell_of =
+        |first: usize, last: usize, letter: usize, letters: usize| match span_of(first, last) {
+            Some((start, end, held)) if sung.swell => {
+                swelling(start, end, held, position, letter, letters)
+            }
+            _ => 0.,
+        };
     // a right-to-left line is read from its right edge, so its fill grows from there, and the
     // text inside it hangs from that edge to line up with the text beneath
     let rtl = plan.rtl;
@@ -2510,12 +3005,9 @@ fn karaoke_lane(
             })
             .overflow_hidden()
             .text_color(tint)
-            .when(reveal.landing > 0., |this| {
-                let fade = edge_fade * reveal.landing;
-                match rtl {
-                    true => this.fade_sides(fade, px(0.)),
-                    false => this.fade_sides(px(0.), fade),
-                }
+            .when(reveal.soft > px(0.), |this| match rtl {
+                true => this.fade_sides(reveal.soft, px(0.)),
+                false => this.fade_sides(px(0.), reveal.soft),
             })
             .child(
                 div()
@@ -2541,14 +3033,26 @@ fn karaoke_lane(
             .flex_col()
             .text_left()
             .children((0..plan.rows.len()).map(|row| {
-                let reveal = revealed(plan, row, &windows, position, edge_fade);
-                lifted(
-                    div()
-                        .flex()
-                        .when(hugs_end(voice, sung.mirrored), |this| this.justify_end())
-                        .child(lit(plan.text[row].clone(), reveal)),
-                    sung,
-                )
+                let reveal = revealed(plan, row, &windows, position, edge_fade, sung.fit);
+                let paint = || lit(plan.text[row].clone(), reveal);
+                div()
+                    .flex()
+                    .when(hugs_end(voice, sung.mirrored), |this| this.justify_end())
+                    .child(risen_row(
+                        plan,
+                        row,
+                        reveal,
+                        &paint,
+                        Letters {
+                            rise: &rise_of,
+                            glow: &glow_of,
+                            swell: &swell_of,
+                            swells: &swells_of,
+                            unit: &unit_of,
+                        },
+                        verse,
+                        sung,
+                    ))
             })),
         true => div()
             .flex()
@@ -2566,14 +3070,440 @@ fn karaoke_lane(
                     shown: share > 0.,
                     width: None,
                     share,
-                    landing: match share < 1. {
-                        true => ((1. - share) / LANDING).min(1.),
-                        false => 0.,
+                    soft: match share < 1. {
+                        true => edge_fade * ((1. - share) / LANDING).min(1.),
+                        false => px(0.),
                     },
                 };
-                lit(fragments[index].clone(), reveal)
+                let unit = unit_of(index);
+                let share = rise_of(unit, unit);
+                raised(
+                    lit(fragments[index].clone(), reveal),
+                    sung.rise * share,
+                    sung.off_grid,
+                )
             })),
     }
+}
+
+/// How the letters of a karaoke row move at the current position, asked per word on screen by
+/// its first and last spoken syllable, so a word made of several syllables rises, glows and
+/// swells once over the whole time it is sung.
+struct Letters<'a> {
+    /// How far a word has risen, from 0 on the line to 1.
+    rise: &'a dyn Fn(usize, usize) -> f32,
+    /// The opacity of a word's glow, 0 where it does not glow.
+    glow: &'a dyn Fn(usize, usize) -> f32,
+    /// How much larger the `letter`th of a word's `letters` is drawn than its own size, 0 where
+    /// it is not swollen.
+    swell: &'a dyn Fn(usize, usize, usize, usize) -> f32,
+    /// Whether a word is held long enough to swell at all.
+    swells: &'a dyn Fn(usize, usize) -> bool,
+    /// The spoken unit a fragment of the row belongs to, which every other question is asked by.
+    unit: &'a dyn Fn(usize) -> usize,
+}
+
+/// One letter of a karaoke row and how it stands at the current position.
+#[derive(Clone, Copy)]
+struct Mark {
+    /// Which word on screen it belongs to, counted along the row.
+    word: usize,
+    /// Where the letter starts along the row.
+    start: Pixels,
+    /// Where the next letter starts, or the row ends.
+    end: Pixels,
+    /// The point of its word on screen it swells away from: the word's start when the word ends
+    /// the row, so it grows into the free room after it, and the word's middle otherwise.
+    anchor: Pixels,
+    /// How far it has risen, from 0 to 1.
+    share: f32,
+    /// The opacity of its word's glow.
+    glow: f32,
+    /// How much larger it is drawn than its own size.
+    grown: f32,
+    /// Whether its word swells, which keeps its row drawn letter by letter the whole time its
+    /// verse is sung, so the row never changes how it is drawn in the middle of a syllable.
+    big: bool,
+}
+
+/// One measured row of a karaoke verse whose words rise one after another as the sweep reaches
+/// them, with a faint glow over a long held syllable whose letters also swell a little.
+/// Every letter is its own whole glyph at the place the row's shaping gave it, so a letter moves
+/// without cutting into its neighbours, and the sweep is laid over each letter from the same
+/// front so its soft edge runs across them unbroken. A row whose letters all stand together is
+/// drawn whole by `paint`.
+fn risen_row(
+    plan: &Wrapped,
+    row: usize,
+    reveal: Reveal,
+    paint: &dyn Fn() -> Div,
+    letters: Letters,
+    verse: Pixels,
+    sung: &Sung,
+) -> Div {
+    // the cells were measured at the active size, and a verse drawn smaller scales them down
+    let cells = plan.cells.get(row).map(Vec::as_slice).unwrap_or_default();
+    let texts = plan.letters.get(row).map(Vec::as_slice).unwrap_or_default();
+    let word_of = |fragment: usize| (letters.unit)(fragment);
+    let row_width = plan.rows[row]
+        .clone()
+        .map(|index| plan.widths.get(index).copied().unwrap_or(px(0.)))
+        .fold(px(0.), |sum, width| sum + width)
+        * sung.fit;
+    let moving = sung.rise > px(0.);
+    // each spoken syllable of the row with its first cell and how many cells it has
+    let mut syllables: Vec<(usize, usize, usize)> = Vec::new();
+    let mut first = 0;
+    while first < cells.len() {
+        let word = word_of(cells[first].1);
+        let count = cells[first..]
+            .iter()
+            .take_while(|&&(_, fragment)| word_of(fragment) == word)
+            .count();
+        syllables.push((word, first, count));
+        first += count;
+    }
+    // syllables written together, like "On" and "ly", make one word on screen, which rises and
+    // swells as one so it never breaks into a staircase
+    let mut marks: Vec<Mark> = Vec::with_capacity(cells.len());
+    let mut at = 0;
+    while at < syllables.len() {
+        let joined = syllables[at + 1..]
+            .iter()
+            .zip(&syllables[at..])
+            .take_while(|&(&(_, next, _), &(_, _, _))| {
+                let left = plan
+                    .fragments
+                    .get(cells[next - 1].1)
+                    .map_or("", |text| text.as_ref());
+                let right = plan
+                    .fragments
+                    .get(cells[next].1)
+                    .map_or("", |text| text.as_ref());
+                !separable(left, right)
+            })
+            .count();
+        let group = &syllables[at..=at + joined];
+        let (first_word, first_cell, _) = group[0];
+        let (last_word, last_cell, last_count) = group[group.len() - 1];
+        let cells_end = last_cell + last_count;
+        let count = cells_end - first_cell;
+        let from = cells[first_cell].0 * sung.fit;
+        let end = cells
+            .get(cells_end)
+            .map_or(row_width, |next| next.0 * sung.fit);
+        let anchor = match cells_end >= cells.len() {
+            true => from,
+            false => (from + end) / 2.,
+        };
+        let share = match moving {
+            true => {
+                ((letters.rise)(first_word, last_word) * sung.rise_steps).round() / sung.rise_steps
+            }
+            false => 0.,
+        };
+        let big = sung.swell && (letters.swells)(first_word, last_word);
+        let glow = (letters.glow)(first_word, last_word);
+        // a word that ends its row grows into the free room after it, and any other one only as
+        // far as leaves the spaces around it open
+        let room = match cells_end >= cells.len() {
+            true => 1.,
+            false => (SWELL_ROOM * 2. * sung.size.as_f32() / (end - from).as_f32().max(1.) / SWELL)
+                .min(1.),
+        };
+        for cell in first_cell..cells_end {
+            let letter = cell - first_cell;
+            marks.push(Mark {
+                word: at,
+                start: cells[cell].0 * sung.fit,
+                end: cells
+                    .get(cell + 1)
+                    .map_or(row_width, |next| next.0 * sung.fit),
+                anchor,
+                share,
+                glow,
+                grown: match big {
+                    true => room * (letters.swell)(first_word, last_word, letter, count),
+                    false => 0.,
+                },
+                big,
+            });
+        }
+        at += group.len();
+    }
+    let together = marks.first().is_none_or(|first| {
+        marks
+            .iter()
+            .all(|mark| mark.share == first.share && mark.glow <= 0. && !mark.big)
+    });
+    if together {
+        let share = marks.first().map_or(0., |mark| mark.share);
+        return raised(paint(), sung.rise * share, sung.off_grid);
+    }
+
+    let rtl = plan.rtl;
+    let bleed = verse * SLICE_BLEED;
+    let place = move |this: Div, near: Pixels| match rtl {
+        true => this.right(near),
+        false => this.left(near),
+    };
+    let tint = sung.karaoke_tint;
+    let front = reveal.width.unwrap_or(row_width * reveal.share);
+    // the fill as the words are timed, before `revealed` stretched it to carry the soft edge past
+    // the row's ends, so a syllable's first letter starts to glow just as the syllable starts
+    let timed = match reveal.width.is_some() && row_width > px(0.) {
+        true => front * (row_width / (row_width + reveal.soft)),
+        false => front,
+    };
+    let blur = (verse * GLOW_BLUR).max(GLOW_BLUR_LEAST);
+    // a right-to-left word is drawn whole, since its letters join across its syllables and
+    // shaping them one by one would break them apart
+    let mut pieces: Vec<(Mark, SharedString)> = Vec::with_capacity(marks.len());
+    for (mark, text) in marks.iter().zip(texts) {
+        match pieces.last_mut() {
+            Some((last, joined)) if rtl && last.word == mark.word => {
+                last.end = mark.end;
+                // a joined word swells only as far as all of its letters do
+                last.grown = last.grown.min(mark.grown);
+                *joined = SharedString::from(format!("{joined}{text}"));
+            }
+            _ => pieces.push((*mark, text.clone())),
+        }
+    }
+    let glyphs = pieces.iter().map(|(mark, text)| {
+        // a swollen letter is drawn at the size it has grown to rather than scaled as a layer,
+        // which would soften it, and its box is the letter's own box at that size
+        let drawn = match mark.grown > 0. {
+            true => {
+                (sung.size.as_f32() * (1. + mark.grown) / SIZE_STEP).round() * SIZE_STEP
+                    / sung.size.as_f32()
+            }
+            false => 1.,
+        };
+        let width = mark.end - mark.start;
+        // how far past the letter's start the sweep has reached
+        let reached = front - mark.start;
+        // a letter glows as far as the fill has crossed it, so the glow follows the fill
+        let glow = match reveal.shown && width > px(0.) {
+            true => mark.glow * ease_in_out(((timed - mark.start) / width).clamp(0., 1.)),
+            false => 0.,
+        };
+        // a glowing letter lets some of its glow through
+        let lit = tint.opacity(1. - GLOW_SEE * (glow / GLOW_MOST).min(1.));
+        // the letter moves away from its anchor by its exact growth rather than by the stepped
+        // size it is drawn at, since one size step moves a letter far from its anchor by a
+        // whole pixel or more, and the box reaches `bleed` past the letter on every side, so
+        // nothing it paints is cut
+        let near = mark.anchor + (mark.start - mark.anchor) * (1. + mark.grown) - bleed * drawn;
+        let span = (width + bleed * 2.) * drawn;
+        // A letter that never moves, in a verse kept on the grid, stays hinted on a whole-pixel
+        // baseline as the whole row draws it, so it never shifts when a neighbour starts to glow.
+        // Every box inside keeps its fraction across, since a rounded one would shift the letter.
+        let rest = !sung.off_grid && mark.share <= 0. && drawn == 1.;
+        let grid = move |this: Div| match rest {
+            true => this.pixel_snap(true).pixel_snap_x(false),
+            false => this,
+        };
+        let glyph = || {
+            grid(place(div().absolute().top(bleed), bleed * drawn))
+                .whitespace_nowrap()
+                .child(text.clone())
+        };
+        let full = reveal.shown && reached - reveal.soft >= width + bleed;
+        let partly = reveal.shown && !full && reached > -bleed;
+        let halo = (glow > 0.).then(|| {
+            glyph()
+                .text_color(gpui::transparent_black())
+                .text_shadow([TextShadow {
+                    color: tint.opacity(glow),
+                    offset: Point::default(),
+                    blur: blur * drawn,
+                }])
+        });
+        let sweep = partly.then(|| {
+            let soft = reveal.soft * drawn;
+            grid(place(div().absolute().top_0().bottom_0(), px(0.)))
+                .w((reached + bleed) * drawn)
+                .overflow_hidden()
+                .text_color(lit)
+                .map(|this| match rtl {
+                    true => this.fade_sides(soft, px(0.)),
+                    false => this.fade_sides(px(0.), soft),
+                })
+                .child(glyph())
+        });
+        let letter = grid(place(div().absolute().top(-bleed).bottom(-bleed), near))
+            .w(span)
+            .when(drawn != 1., |this| this.text_size(sung.size * drawn))
+            .children(halo)
+            .child(glyph())
+            // a sung letter lies over its unsung self, as the sweep does while it crosses it, so
+            // it keeps its colour when the sweep moves on
+            .when(full, |this| this.child(glyph().text_color(lit)))
+            .children(sweep);
+        // a larger letter sits centred on its line, so it rises by what that moves its baseline
+        // and grows up from where it stands
+        let lift = sung.rise * mark.share + sung.size * BASELINE * (drawn - 1.);
+        risen(letter, lift, bleed)
+    });
+
+    // the letters keep the unrounded places the shaping gave them, so a letter stands where the
+    // whole row draws it however the row lands on the pixel grid
+    div()
+        .relative()
+        .flex_none()
+        .pixel_snap(false)
+        .child(paint().invisible())
+        .children(glyphs)
+}
+
+/// Raises a positioned element by `rise` through layout. Its parent opts out of pixel snapping,
+/// so the rise keeps its fraction and its text is drawn at a quarter pixel rather than stepping
+/// a whole one or softening in a layer. `above` is how far the element already reaches above its
+/// place.
+fn risen(word: Div, rise: Pixels, above: Pixels) -> Div {
+    match rise > px(0.) {
+        true => word.top(-above - rise),
+        false => word,
+    }
+}
+
+/// Raises an element in the flow by `rise`, in a wrapper that keeps its place on the pixel grid
+/// and lets the element inside move between pixels. An element at rest stays on the grid unless
+/// `off_grid` asks it to be drawn the way it is when it moves.
+fn raised(word: Div, rise: Pixels, off_grid: bool) -> Div {
+    match rise > px(0.) || off_grid {
+        true => div().pixel_snap(false).child(risen(word, rise, px(0.))),
+        false => word,
+    }
+}
+
+/// How far a fully risen letter of a `verse` sized line stands above it, in whole device pixels
+/// at `scale` so a risen letter sits on the pixel grid.
+fn letter_rise(verse: Pixels, scale: f32) -> Pixels {
+    px((verse.as_f32() * LETTER_RISE * scale).round().max(1.) / scale)
+}
+
+/// How far a syllable sung from `start` to `end` has risen at `position`, from 0 to 1. Its letters
+/// rise together, so a word never breaks into a staircase, in a slow rise that starts when the
+/// sweep reaches it and keeps going while the sweep crosses the rest of the line. A syllable held
+/// longer than `RISE_LEAST` stretches the rise to its own length. The result depends only on the
+/// position, so a seek lands every word where it belongs.
+/// The spoken units a line moves by, one for every fragment of `plan`, and when each unit is
+/// sung. A word written without spaces and timed as one syllable, like a line of Japanese sung
+/// as a single word, is sung a character at a time, so each of its fragments becomes a unit of
+/// its own over an even share of the word's time. Any other word is one unit.
+fn spoken_units(
+    plan: &Wrapped,
+    windows: &[(std::time::Duration, std::time::Duration)],
+) -> (Vec<usize>, Vec<(std::time::Duration, std::time::Duration)>) {
+    let mut units = Vec::with_capacity(plan.spoken.len());
+    let mut moments = Vec::new();
+    let mut index = 0;
+    while index < plan.spoken.len() {
+        let word = plan.spoken[index];
+        let count = plan.spoken[index..]
+            .iter()
+            .take_while(|&&other| other == word)
+            .count();
+        let (start, end) = windows.get(word).copied().unwrap_or_default();
+        let unspaced = count > 1
+            && plan.fragments[index..index + count].iter().all(|fragment| {
+                fragment
+                    .chars()
+                    .all(|letter| wide(letter) || letter.is_whitespace())
+            });
+        match unspaced {
+            true => {
+                let span = end.saturating_sub(start);
+                for part in 0..count {
+                    units.push(moments.len());
+                    moments.push((
+                        start + span.mul_f32(part as f32 / count as f32),
+                        start + span.mul_f32((part + 1) as f32 / count as f32),
+                    ));
+                }
+            }
+            false => {
+                units.extend(std::iter::repeat_n(moments.len(), count));
+                moments.push((start, end));
+            }
+        }
+        index += count;
+    }
+    (units, moments)
+}
+
+fn rising(
+    start: std::time::Duration,
+    end: std::time::Duration,
+    position: std::time::Duration,
+) -> f32 {
+    let held = end.saturating_sub(start);
+    let span = held.max(std::time::Duration::from_secs_f32(RISE_LEAST));
+    let progress = progress_between(start, start + span, position);
+    1. - (1. - progress) * (1. - progress)
+}
+
+/// The opacity of the glow over a word sung from `start` to `end`, at `position`, whose longest
+/// syllable is `held`. Only a word with a syllable held past `GLOW_SHORT` glows, from the moment
+/// it starts. The glow holds through the word, keeps brightening through its first half when the
+/// hold passes `GLOW_LONG`, and fades out once the word ends. Each letter shows only as much of it
+/// as the fill has reached, so the glow spreads across the word with the fill.
+fn glowing(
+    start: std::time::Duration,
+    end: std::time::Duration,
+    held: std::time::Duration,
+    position: std::time::Duration,
+) -> f32 {
+    let secs = held.as_secs_f32();
+    let weight = ((secs - GLOW_SHORT) / (GLOW_LONG - GLOW_SHORT)).clamp(0., 1.);
+    if weight <= 0. || position < start {
+        return 0.;
+    }
+    let sung = end.saturating_sub(start);
+    let fade = sung
+        .div_f32(3.)
+        .min(std::time::Duration::from_secs_f32(GLOW_FADE));
+    let gone = ease_in_out(progress_between(end, end + fade, position));
+    let longer = ease_in_out(((secs - GLOW_LONG) / (GLOW_LONGEST - GLOW_LONG)).clamp(0., 1.));
+    let swell = ease_in_out(progress_between(start, start + sung / 2, position));
+    (GLOW * weight + (GLOW_MOST - GLOW) * longer * swell) * (1. - gone)
+}
+
+/// How much larger the `letter`th of the `letters` of a word sung from `start` to `end`, whose
+/// longest syllable is `held`, is drawn at `position`, 0 at its own size. Only a word with a
+/// syllable held past `SWELL_SHORT` swells. The letters start to grow one after another over the
+/// first part of the word and are full grown well before it ends, then settle back one after
+/// another once it has.
+fn swelling(
+    start: std::time::Duration,
+    end: std::time::Duration,
+    held: std::time::Duration,
+    position: std::time::Duration,
+    letter: usize,
+    letters: usize,
+) -> f32 {
+    let secs = held.as_secs_f32();
+    let weight = ease_in_out(((secs - SWELL_SHORT) / (SWELL_LONG - SWELL_SHORT)).clamp(0., 1.));
+    if weight <= 0. {
+        return 0.;
+    }
+    let sung = end.saturating_sub(start);
+    let along = letter as f32 / letters.max(1) as f32;
+    let from = start + sung.mul_f32(SWELL_SPREAD * along);
+    let grow = ease_in_out(progress_between(
+        from,
+        from + sung.mul_f32(SWELL_GROW),
+        position,
+    ));
+    let settle_from = end + std::time::Duration::from_secs_f32(SWELL_WAVE * along);
+    let settle = ease_in_out(progress_between(
+        settle_from,
+        settle_from + std::time::Duration::from_secs_f32(SWELL_SETTLE),
+        position,
+    ));
+    SWELL * weight * grow * (1. - settle)
 }
 
 #[derive(Clone, Copy)]
@@ -2581,64 +3511,123 @@ struct Reveal {
     shown: bool,
     width: Option<Pixels>,
     share: f32,
-    landing: f32,
+    /// How wide the soft edge at the far end of the fill is.
+    soft: Pixels,
 }
 
+/// How far the karaoke fill has reached across one row at `position`. The fill follows one
+/// smooth curve through the start and end of every word in the row, so its speed changes
+/// gradually from word to word and eases in and out around rests rather than surging at the
+/// start of each word. `fit` scales the measured row to the size the verse is drawn at.
 fn revealed(
     plan: &Wrapped,
     row: usize,
-    windows: &[(std::time::Duration, std::time::Duration, bool)],
+    windows: &[(std::time::Duration, std::time::Duration)],
     position: std::time::Duration,
     fade: Pixels,
+    fit: f32,
 ) -> Reveal {
-    let mut front = px(0.);
+    // the time and place every word of the row starts and ends at
+    let mut keys: Vec<(f32, f32)> = Vec::new();
+    let mut key = |at: f32, reach: Pixels| match keys.last_mut() {
+        Some(last) if at <= last.0 => last.1 = last.1.max(reach.as_f32()),
+        _ => keys.push((
+            at,
+            keys.last().map_or(0., |last| last.1).max(reach.as_f32()),
+        )),
+    };
     let mut offset = px(0.);
-    for index in plan.rows[row].clone() {
-        let mine = plan.widths.get(index).copied().unwrap_or(px(0.));
-        let word = plan.spoken.get(index).copied().unwrap_or(index);
-        let Some(&(start, end, last)) = windows.get(word) else {
-            offset += mine;
+    let mut fragments = plan.rows[row].clone().peekable();
+    while let Some(first) = fragments.next() {
+        let word = plan.spoken.get(first).copied().unwrap_or(first);
+        let from = offset;
+        let mut last = first;
+        offset += plan.widths.get(first).copied().unwrap_or(px(0.));
+        while let Some(next) = fragments.next_if(|&next| plan.spoken.get(next) == Some(&word)) {
+            offset += plan.widths.get(next).copied().unwrap_or(px(0.));
+            last = next;
+        }
+        let Some(&(start, end)) = windows.get(word) else {
             continue;
         };
-
-        // a wide character or a phrase timed as one word fills at an even pace;
-        // the eased curve only reads as a flourish across Latin letters
-        let even = plan.evenly.get(word).copied().unwrap_or(false);
-        let share = match even {
-            true => progress_between(start, end, position),
-            false => swept(start, end, position, last),
+        // a word that wraps onto the next row spends only its share of its time on this one
+        let (before, whole) = plan.spans.get(first).copied().unwrap_or((px(0.), px(0.)));
+        let after = plan
+            .spans
+            .get(last)
+            .map_or(whole, |&(before, _)| before + plan.widths[last]);
+        let (enter, leave) = match whole > px(0.) {
+            true => (before / whole, after / whole),
+            false => (0., 1.),
         };
-        if share > 0. {
-            // a word covering several fragments hands each its own slice of the
-            // sweep, and the edge follows whichever reaches furthest
-            let (before, whole) = plan.spans.get(index).copied().unwrap_or((px(0.), mine));
-            let part = match mine > px(0.) {
-                true => ((whole * share - before) / mine).clamp(0., 1.),
-                false => 0.,
-            };
-            let reach = offset + mine * part;
-            if part > 0. && reach > front {
-                front = reach;
-            }
-        }
-        offset += mine;
+        let span = (end - start.min(end)).as_secs_f32();
+        key(start.as_secs_f32() + span * enter, from);
+        key(start.as_secs_f32() + span * leave, offset);
     }
+    // the rows were measured at the active size, and a verse drawn smaller scales them down
+    let front = px(monotone(&keys, position.as_secs_f32())) * fit;
+    let offset = offset * fit;
 
-    // The edge keeps one soft trail the whole way across a row, no wider than
-    // the text left to reveal. Letting it harden at every word would drag the
-    // visible edge back each time, and a word can end mid-word: providers split
-    // "nothing" into "no" and "thing".
-    let landing = match fade > px(0.) {
-        true => ((offset - front) / fade).min(1.),
-        false => 0.,
+    // The soft edge keeps one width the whole way across the row, centred on the front. The
+    // front is stretched so the edge starts wholly before the first letter and ends wholly
+    // past the last, which leaves an untouched row dark and a finished one fully lit.
+    let reach = match offset > px(0.) {
+        true => front * ((offset + fade) / offset),
+        false => px(0.),
     };
 
     Reveal {
-        shown: front > px(0.),
-        width: Some(front),
+        shown: reach > px(0.),
+        width: Some(reach),
         share: 1.,
-        landing,
+        soft: fade,
     }
+}
+
+/// The value at `at` of a monotone cubic through `keys`, which are (time, value) pairs with both
+/// rising. It never overshoots a key, eases in from the first and out to the last, and holds
+/// still along a stretch where the value does not change. Before the first key it is 0 and after
+/// the last it is the last value.
+fn monotone(keys: &[(f32, f32)], at: f32) -> f32 {
+    let (Some(&(first, _)), Some(&(end, last))) = (keys.first(), keys.last()) else {
+        return 0.;
+    };
+    if at <= first {
+        return 0.;
+    }
+    if at >= end {
+        return last;
+    }
+    let segment = keys.windows(2).position(|pair| at < pair[1].0).unwrap_or(0);
+    let slope = |index: usize| {
+        let (t0, x0) = keys[index];
+        let (t1, x1) = keys[index + 1];
+        (x1 - x0) / (t1 - t0).max(f32::EPSILON)
+    };
+    let span = |index: usize| keys[index + 1].0 - keys[index].0;
+    // the tangent at a key, the weighted harmonic mean of the slopes on either side, as PCHIP
+    // takes it, and flat at both ends and wherever the value stops changing
+    let tangent = |index: usize| {
+        if index == 0 || index + 1 >= keys.len() {
+            return 0.;
+        }
+        let (before, after) = (slope(index - 1), slope(index));
+        if before <= 0. || after <= 0. {
+            return 0.;
+        }
+        let (left, right) = (span(index - 1), span(index));
+        let (w1, w2) = (2. * right + left, right + 2. * left);
+        (w1 + w2) / (w1 / before + w2 / after)
+    };
+    let (t0, x0) = keys[segment];
+    let (_, x1) = keys[segment + 1];
+    let h = span(segment).max(f32::EPSILON);
+    let s = ((at - t0) / h).clamp(0., 1.);
+    let (s2, s3) = (s * s, s * s * s);
+    (2. * s3 - 3. * s2 + 1.) * x0
+        + (s3 - 2. * s2 + s) * h * tangent(segment)
+        + (-2. * s3 + 3. * s2) * x1
+        + (s3 - s2) * h * tangent(segment + 1)
 }
 
 fn secondary_lyrics_lane(
@@ -2655,8 +3644,9 @@ fn secondary_lyrics_lane(
     let shade = |singing: bool| {
         let active =
             singing && position >= lane.start && lane.sung_end().is_none_or(|end| position < end);
-        let karaoke =
-            secondary_karaoke_visible(lane, singing, position) && sung.karaoke && lane.worded();
+        // a sung lane keeps the colour its fill runs over from the moment its line is sung, so
+        // it does not jump when its own singing starts
+        let karaoke = singing && sung.karaoke && lane.worded();
 
         match (active, passed, karaoke) {
             (_, _, true) => quiet(theme),
@@ -2669,8 +3659,16 @@ fn secondary_lyrics_lane(
     let tint = shade(true);
     let size = sung.lane;
     let karaoke_capable = sung.karaoke && lane.worded();
-    // a lane holds still while the line above it grows
-    let still = Sung { lift: 1., ..*sung };
+    // a lane holds still while the line above it grows and rises
+    let still = Sung {
+        glow: false,
+        fit: 1.,
+        size,
+        rise: px(0.),
+        swell: false,
+        off_grid: false,
+        ..*sung
+    };
     let lyrics =
         div()
             .text_size(size)
@@ -2717,14 +3715,6 @@ fn secondary_lane_started(lane: &music::LyricsLane, position: std::time::Duratio
     position >= lane.start
 }
 
-fn secondary_karaoke_visible(
-    lane: &music::LyricsLane,
-    line_active: bool,
-    position: std::time::Duration,
-) -> bool {
-    line_active && secondary_lane_started(lane, position)
-}
-
 fn selected_romanization(
     romanized: &Option<music::RomanizedText>,
     scripts: Option<RomanizationScripts>,
@@ -2735,17 +3725,21 @@ fn selected_romanization(
         .then(|| romanized.text.clone())
 }
 
-/// Which source a sheet came from and, when it names them, who wrote the song.
-fn credit_lines(source: &str, writers: &[String]) -> (SharedString, Option<SharedString>) {
-    let from = match source == music::lyrics::LOCAL {
-        true => t!("lyrics-source-local"),
-        false => t!("lyrics-source", source = source),
+/// Which source a sheet came from and who wrote the song when it names them. A source that asks to
+/// be credited is named as that service, with its link.
+fn credit_lines(source: &str, writers: &[String]) -> CreditLines {
+    let credit = lyrics::credit(source);
+    let from = match (source == lyrics::LOCAL, credit) {
+        (true, _) => t!("lyrics-source-local"),
+        (false, Some(credit)) => t!("lyrics-source", source = credit.name),
+        (false, None) => t!("lyrics-source", source = source),
     };
     let by = (!writers.is_empty()).then(|| {
         let writers = writers.join(", ");
         t!("lyrics-writers", writers = writers.as_str())
     });
-    (from, by)
+    let link = credit.map(|credit| credit.url);
+    CreditLines { from, link, by }
 }
 
 /// A fingerprint of a font name, so the sheet notices a change of font without keeping a copy.
@@ -2782,6 +3776,58 @@ fn karaoke_window(
         None => sung,
     };
     (start, end)
+}
+
+/// How many letters of a word the fill runs through, leaving out the spaces around it.
+fn letters_in(word: &music::LyricsWord) -> usize {
+    word.text.trim().chars().count().max(1)
+}
+
+/// The fastest the karaoke fill may run through `lines`, in letters a second: `PACE_HEADROOM`
+/// times the pace of the song's median word, and never below `PACE_LEAST`. Lyrics without word
+/// timings set no limit.
+fn pace_limit(lines: &[music::LyricsLine]) -> f32 {
+    let mut paces = lines
+        .iter()
+        .filter_map(|line| Some((line.start, line.words.as_deref()?)))
+        .flat_map(|(start, words)| {
+            (0..words.len()).map(move |index| {
+                let (from, to) = karaoke_window(start, words, index);
+                letters_in(&words[index]) as f32 / (to - from).as_secs_f32().max(0.01)
+            })
+        })
+        .collect::<Vec<_>>();
+    if paces.is_empty() {
+        return f32::INFINITY;
+    }
+    let middle = paces.len() / 2;
+    let (_, median, _) = paces.select_nth_unstable_by(middle, f32::total_cmp);
+    (*median * PACE_HEADROOM).max(PACE_LEAST)
+}
+
+/// The fill windows of a line's words, retimed so the fill never runs faster than `pace` letters
+/// a second. A word too quick for it ends later, pushing the words after it along until a rest
+/// lets the fill catch up, and the fill never falls more than `PACE_LAG` behind the singing.
+fn paced(
+    windows: Vec<(std::time::Duration, std::time::Duration)>,
+    words: &[music::LyricsWord],
+    pace: f32,
+) -> Vec<(std::time::Duration, std::time::Duration)> {
+    if !pace.is_finite() {
+        return windows;
+    }
+    let mut free = std::time::Duration::ZERO;
+    windows
+        .into_iter()
+        .zip(words)
+        .map(|((start, end), word)| {
+            let begin = start.max(free).min(start + PACE_LAG);
+            let least = std::time::Duration::from_secs_f32(letters_in(word) as f32 / pace);
+            let finish = (begin + least).min(end + PACE_LAG).max(end).max(begin);
+            free = finish;
+            (begin, finish)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2876,12 +3922,10 @@ fn ramp(at: std::time::Instant, window: &mut Window) -> f32 {
     ease_out_expo(progress)
 }
 
-/// Scales one line of text without touching the space between it and the next.
-fn lifted(row: Div, sung: &Sung) -> Div {
-    match sung.lift == 1. {
-        true => row,
-        false => row.layer_scale(sung.lift).layer_scale_origin(sung.from),
-    }
+/// Rounds a font size, or the part of one a verse has grown by, to the nearest `SIZE_STEP`, so
+/// text that grows or shrinks through many sizes keeps few of them in the glyph atlas.
+fn stepped_size(size: Pixels) -> Pixels {
+    px((size.as_f32() / SIZE_STEP).round() * SIZE_STEP)
 }
 
 /// How much a window grows fullscreen lyrics past `LYRICS_FRAME`. The tighter of its width and
@@ -2911,15 +3955,21 @@ fn plain_lyrics_fragments(line: &str) -> Vec<String> {
     let mut fragments = Vec::new();
     let mut start = 0;
     let mut spacing = false;
+    let mut before = None;
     let mut previous = None;
     for (index, letter) in line.char_indices() {
         if letter.is_whitespace() {
             spacing = true;
-        } else if spacing || previous.is_some_and(|previous| parts(previous, letter)) {
+        } else if spacing
+            || previous.is_some_and(|previous| {
+                parts(previous, letter) || hyphen_break(before, previous, letter)
+            })
+        {
             fragments.push(line[start..index].to_owned());
             start = index;
             spacing = false;
         }
+        before = previous;
         previous = Some(letter);
     }
     if start < line.len() {
@@ -2936,10 +3986,16 @@ struct Wrapped {
     rows: Vec<Range<usize>>,
     widths: Vec<Pixels>,
     spans: Vec<(Pixels, Pixels)>,
-    evenly: Vec<bool>,
     text: Vec<SharedString>,
     /// Whether the line reads right to left, which sets the side its karaoke fill starts from.
     rtl: bool,
+    /// Where each row may be cut for its letters to rise on their own, as the offset of every
+    /// letter from the row's reading start and the fragment it belongs to. A right-to-left row
+    /// is cut only between fragments, since its letters are not measured one by one.
+    cells: Vec<Vec<(Pixels, usize)>>,
+    /// The text of every cell in `cells`, a letter with its combining marks or, in a
+    /// right-to-left row, a whole fragment.
+    letters: Vec<Vec<SharedString>>,
 }
 
 fn lyrics_wrap_rows(
@@ -2969,41 +4025,51 @@ fn lyrics_wrap_rows(
             .collect::<String>(),
     );
     let rtl = right_to_left(&whole);
-    let widths = match has_right_to_left(&whole) {
+    let (widths, marks) = match has_right_to_left(&whole) {
         // right-to-left text sits left of what follows it, so positions along the shaped line no
-        // longer measure a fragment: each is shaped on its own instead
+        // longer measure a fragment: each is shaped on its own instead, and cut only at its ends
         true => parts
             .iter()
             .map(|(text, _)| {
                 let run = style.to_run(text.len());
-                window
+                let width = window
                     .text_system()
                     .shape_line(SharedString::from(text.clone()), font_size, &[run], None)
-                    .width
+                    .width;
+                (width, vec![px(0.)])
             })
-            .collect::<Vec<_>>(),
+            .unzip::<_, _, Vec<_>, Vec<_>>(),
         false => {
             let run = style.to_run(whole.len());
             let shaped = window
                 .text_system()
                 .shape_line(whole, font_size, &[run], None);
             let mut widths = Vec::with_capacity(parts.len());
+            let mut marks = Vec::with_capacity(parts.len());
             let mut at = 0;
             let mut left = shaped.x_for_index(0);
             for (text, _) in parts {
+                marks.push(
+                    text.char_indices()
+                        .map(|(char_at, _)| shaped.x_for_index(at + char_at) - left)
+                        .collect::<Vec<_>>(),
+                );
                 at += text.len();
                 let right = shaped.x_for_index(at);
                 widths.push(right - left);
                 left = right;
             }
-            widths
+            (widths, marks)
         }
     };
     let breaks = fragments
         .iter()
         .enumerate()
         .map(|(index, fragment)| match index.checked_sub(1) {
-            Some(previous) => separable(&fragments[previous], fragment),
+            Some(previous) => {
+                separable(&fragments[previous], fragment)
+                    || hyphen_joins(&fragments[previous], fragment)
+            }
             None => true,
         })
         .collect::<Vec<_>>();
@@ -3020,11 +4086,51 @@ fn lyrics_wrap_rows(
             ))
         })
         .collect::<Vec<_>>();
+    let (cells, letters) = rows
+        .iter()
+        .map(|row| {
+            let mut cells: Vec<(Pixels, usize)> = Vec::new();
+            let mut letters: Vec<String> = Vec::new();
+            let mut offset = px(0.);
+            for index in row.clone() {
+                let text = parts[index].0.as_str();
+                // a fragment measured one letter at a time is cut at every letter, and one
+                // measured whole stays one piece
+                let starts = match marks[index].len() == text.chars().count() {
+                    true => text.char_indices().map(|(at, _)| at).collect::<Vec<_>>(),
+                    false => vec![0],
+                };
+                for (piece, mark) in marks[index].iter().enumerate() {
+                    let at = offset + *mark;
+                    let bytes = starts.get(piece).copied().unwrap_or(text.len())
+                        ..starts.get(piece + 1).copied().unwrap_or(text.len());
+                    let letter = text.get(bytes).unwrap_or_default();
+                    // a combining mark has no width of its own and stays with its letter
+                    match (cells.last(), letters.last_mut()) {
+                        (Some(&(last, _)), Some(previous)) if at <= last => {
+                            previous.push_str(letter)
+                        }
+                        _ => {
+                            cells.push((at, index));
+                            letters.push(letter.to_owned());
+                        }
+                    }
+                }
+                offset += widths[index];
+            }
+            let letters = letters
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>();
+            (cells, letters)
+        })
+        .unzip::<_, _, Vec<_>, Vec<_>>();
 
     Some(Wrapped {
         rtl,
+        cells,
+        letters,
         spans: word_spans(&spoken, &widths),
-        evenly: evenly_filled(&fragments, &spoken),
         fragments,
         spoken,
         rows,
@@ -3052,21 +4158,6 @@ fn word_spans(spoken: &[usize], widths: &[Pixels]) -> Vec<(Pixels, Pixels)> {
         .collect()
 }
 
-fn evenly_filled(fragments: &[SharedString], spoken: &[usize]) -> Vec<bool> {
-    let words = spoken.iter().copied().max().map_or(0, |last| last + 1);
-    let mut pieces = vec![0usize; words];
-    let mut broad = vec![false; words];
-    for (index, word) in spoken.iter().enumerate() {
-        pieces[*word] += 1;
-        broad[*word] |= fragments[index].chars().any(wide);
-    }
-    pieces
-        .into_iter()
-        .zip(broad)
-        .map(|(pieces, broad)| pieces > 1 || broad)
-        .collect()
-}
-
 fn separable(left: &str, right: &str) -> bool {
     // spacing ends a row
     if right.starts_with(char::is_whitespace) {
@@ -3080,6 +4171,24 @@ fn separable(left: &str, right: &str) -> bool {
         (Some(left), Some(right)) => parts(left, right),
         _ => false,
     }
+}
+
+/// Whether a row may end between two fragments because `left` ends in a hyphen joining it to
+/// `right`. Letter rise keeps such syllables together, so only wrapping asks this.
+fn hyphen_joins(left: &str, right: &str) -> bool {
+    let mut ending = left.chars().rev();
+    match (ending.next(), right.chars().next()) {
+        (Some(hyphen), Some(after)) => hyphen_break(ending.next(), hyphen, after),
+        _ => false,
+    }
+}
+
+/// Whether a row may end after `hyphen` when it joins two words, as in `La-la-la` or
+/// `twenty-one`. A leading dash or one before a digit stays with what follows.
+fn hyphen_break(before: Option<char>, hyphen: char, after: char) -> bool {
+    matches!(hyphen, '-' | '\u{2010}')
+        && before.is_some_and(char::is_alphanumeric)
+        && after.is_alphabetic()
 }
 
 fn wide(letter: char) -> bool {
@@ -3156,24 +4265,6 @@ fn anchored_lyrics_offset(view: Pixels, item: Pixels, height: Pixels, reach: Pix
     delta.clamp(-reach, px(0.))
 }
 
-fn swept(
-    start: std::time::Duration,
-    end: std::time::Duration,
-    position: std::time::Duration,
-    tail: bool,
-) -> f32 {
-    let span = end.saturating_sub(start);
-    let travel = match tail {
-        true => span.max(SWEEP_LEAST),
-        false => span.mul_f32(SWEEP_STRETCH).max(SWEEP_LEAST),
-    };
-    let eased = ease_out_cubic(progress_between(start, start + travel, position));
-    match eased >= SWEPT {
-        true => 1.,
-        false => eased,
-    }
-}
-
 fn progress_between(
     start: std::time::Duration,
     end: std::time::Duration,
@@ -3235,7 +4326,7 @@ fn active_lyrics_row(lines: &[music::LyricsLine], position: std::time::Duration)
 fn sung_line(lines: &[music::LyricsLine], position: std::time::Duration) -> Option<usize> {
     match active_instrumental(lines, position) {
         Some(_) => None,
-        None => music::lyrics::active(lines, position),
+        None => lyrics::active(lines, position),
     }
 }
 
@@ -3339,7 +4430,10 @@ fn viewport_haze(
     let Some(place) = viewport_place(scroll, row, view, drift) else {
         return 0.;
     };
-    if place.top + place.height + margin < px(0.) || place.top - margin > view.size.height {
+    // `view` may stop above a translucent bar, and the rows under it still show through
+    if place.top + place.height + margin < px(0.)
+        || place.top - margin > scroll.bounds().size.height
+    {
         return 0.;
     }
     place.travel.abs().powf(HAZE)
@@ -3383,6 +4477,23 @@ fn line_has_passed(line: &music::LyricsLine, position: std::time::Duration) -> b
     line.sung_end().is_some_and(|end| position >= end)
 }
 
+/// When a line's own words end, leaving out the backing vocals under it. A line that is no
+/// longer the one being sung shows none of its lanes, so only its own words keep it lit.
+fn own_sung_end(line: &music::LyricsLine) -> Option<std::time::Duration> {
+    line.words
+        .as_ref()
+        .and_then(|words| words.iter().rev().find(|word| !word.text.trim().is_empty()))
+        .map(|word| word.end.max(word.start).max(line.start))
+        .or(line.end)
+}
+
+/// How long a line keeps its karaoke after its own words end: a paced fill may finish up to
+/// `PACE_LAG` late, and a swollen letter settles after that, before the line is drawn plain.
+fn karaoke_tail() -> std::time::Duration {
+    (PACE_LAG + std::time::Duration::from_secs_f32(SWELL_SETTLE + SWELL_WAVE))
+        .max(Motion::Control.span())
+}
+
 fn primary_karaoke_visible(
     line: &music::LyricsLine,
     line_active: bool,
@@ -3390,9 +4501,7 @@ fn primary_karaoke_visible(
 ) -> bool {
     line_active
         || (position >= line.start
-            && line
-                .sung_end()
-                .is_some_and(|end| position < end + Motion::Control.span()))
+            && own_sung_end(line).is_some_and(|end| position < end + karaoke_tail()))
 }
 
 fn primary_karaoke_fade(
@@ -3403,9 +4512,22 @@ fn primary_karaoke_fade(
     if line_active {
         return 0.;
     }
-    line.sung_end().map_or(0., |end| {
+    own_sung_end(line).map_or(0., |end| {
         progress_between(end, end + Motion::Control.span(), position)
     })
+}
+
+/// The colour of a line's sung letters at `position`. They lie over the line's own letters, so
+/// a lit layer in the line's translucent colour would double it, and it fades out instead.
+fn karaoke_tint(
+    line: &music::LyricsLine,
+    line_active: bool,
+    position: std::time::Duration,
+    theme: &ui::Theme,
+) -> gpui::Hsla {
+    theme
+        .foreground
+        .opacity(1. - primary_karaoke_fade(line, line_active, position))
 }
 
 fn background_line_singing(
@@ -3413,7 +4535,7 @@ fn background_line_singing(
     line_active: bool,
     position: std::time::Duration,
 ) -> bool {
-    !line_active && position >= line.start && line.sung_end().is_some_and(|end| position < end)
+    !line_active && position >= line.start && own_sung_end(line).is_some_and(|end| position < end)
 }
 
 fn instrumental_row(progress: f32, past: bool, verse: Pixels, theme: &ui::Theme) -> Div {
@@ -3491,14 +4613,14 @@ fn has_right_to_left(text: &str) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use music::{LyricsLane, LyricsLine, LyricsWord};
+    use music::{LyricsLine, LyricsWord};
     use ui::Springs;
 
     use super::{
         QueuePosition, Sections, Slot, active_lyrics_row, anchored_lyrics_offset,
-        background_line_singing, karaoke_fragments, karaoke_window, lag_spring, line_has_passed,
-        line_row, lyric_row_count, plain_lyrics_fragments, primary_karaoke_fade,
-        primary_karaoke_visible, secondary_karaoke_visible, wrap_fragment_widths,
+        background_line_singing, karaoke_fragments, karaoke_tail, karaoke_window, lag_spring,
+        line_has_passed, line_row, lyric_row_count, plain_lyrics_fragments, primary_karaoke_fade,
+        primary_karaoke_visible, wrap_fragment_widths,
     };
     use gpui::px;
     use ui::Motion;
@@ -3759,42 +4881,6 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_background_lane_stays_sung_until_its_line_departs() {
-        let lane = LyricsLane {
-            start: Duration::from_secs(2),
-            end: Some(Duration::from_secs(3)),
-            text: "(E)".to_owned(),
-            words: Some(vec![LyricsWord {
-                start: Duration::from_secs(2),
-                end: Duration::from_secs(3),
-                text: "(E)".to_owned(),
-            }]),
-            ..Default::default()
-        };
-
-        assert!(!secondary_karaoke_visible(
-            &lane,
-            true,
-            Duration::from_millis(1999)
-        ));
-        assert!(secondary_karaoke_visible(
-            &lane,
-            true,
-            Duration::from_secs(2)
-        ));
-        assert!(secondary_karaoke_visible(
-            &lane,
-            true,
-            Duration::from_secs(4)
-        ));
-        assert!(!secondary_karaoke_visible(
-            &lane,
-            false,
-            Duration::from_secs(4)
-        ));
-    }
-
-    #[test]
     fn an_overlapped_primary_line_keeps_singing_in_the_background() {
         let line = LyricsLine {
             start: Duration::from_secs(2),
@@ -3826,7 +4912,7 @@ mod tests {
         assert!(!primary_karaoke_visible(
             &line,
             false,
-            Duration::from_secs(8) + Motion::Base.span()
+            Duration::from_secs(8) + karaoke_tail()
         ));
     }
 

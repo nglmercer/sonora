@@ -43,6 +43,7 @@ unit-percent = { $value }%
 unit-db = { $value } dB
 unit-hz = { $value } Hz
 unit-khz = { $value } kHz
+unit-bpm = { $value } BPM
 unit-kbps = { $value } kbps
 unit-gb = { $value } GB
 unit-mb = { $value } MB
@@ -54,16 +55,19 @@ runtime-hours = { $hours }h { $minutes }m
 
 # navigation
 nav-history = Recents
+nav-releases = New Releases
 nav-home = Home
 nav-search = Search
 nav-library = Your Library
 sidebar-library = Library
 nav-settings = Settings
 account-manage = Manage accounts
+account-label-numbered = { $label } ({ $number })
 nav-songs = Songs
 nav-albums = Albums
 nav-playlists = Playlists
 nav-artists = Artists
+nav-radio = Radio
 nav-local = Local Music
 nav-back = Back
 nav-forward = Forward
@@ -96,12 +100,14 @@ library-local-unconfigured = Configure your local library
 app-refresh = Refresh
 app-dev-badge = dev
 app-dev-build = Development build
+app-dev-build-branch = Development build of { $branch }
 downloads-active = Downloading
 downloads-left = { $count ->
     [one] { $count } song left
    *[other] { $count } songs left
 }
 downloads-eta = About { $minutes } min left
+downloads-paused = Paused by the service, resuming in { $seconds } s
 downloads-cancel = Cancel download
 downloads-cancel-all = Cancel all downloads
 app-sign-out = Sign Out
@@ -133,6 +139,7 @@ column-album = Album
 column-genre = Genre
 column-date-added = Date added
 column-date-liked = Date liked
+column-random = Random
 column-added-by = Added by
 column-modified = Modified
 column-length = Length
@@ -146,6 +153,9 @@ column-tracks = Tracks
 filter-history = Filter listening history
 history-empty = Tracks you play will appear here.
 history-not-loaded = Listening history could not be loaded.
+filter-stations = Filter radio stations
+stations-empty = Add a station by its stream address, or import a playlist of stations.
+stations-not-loaded = Radio stations could not be loaded.
 history-clear = Clear history
 history-clear-title = Clear listening history
 history-clear-confirm = Every play is removed from this device. This cannot be undone.
@@ -182,6 +192,8 @@ kind-song = Song
 kind-artist = Artist
 kind-album = Album
 kind-playlist = Playlist
+kind-folder = Folder
+kind-station = Radio station
 
 # song languages
 language-ar = Arabic
@@ -206,10 +218,30 @@ count-songs =
         [one] { $count } song
        *[other] { $count } songs
     }
+count-releases =
+    { $count ->
+        [one] { $count } release
+       *[other] { $count } releases
+    }
 count-tracks =
     { $count ->
         [one] { $count } track
        *[other] { $count } tracks
+    }
+count-stations =
+    { $count ->
+        [one] { $count } station
+       *[other] { $count } stations
+    }
+count-playlists =
+    { $count ->
+        [one] { $count } playlist
+       *[other] { $count } playlists
+    }
+count-folders =
+    { $count ->
+        [one] { $count } folder
+       *[other] { $count } folders
     }
 
 # dates
@@ -219,6 +251,7 @@ date-minutes-ago = { $count } minutes ago
 date-today = Today at { $time }
 date-yesterday = Yesterday at { $time }
 date-time = { $date }, { $time }
+date-month-year = { $month } { $year }
 date-full = { $month } { $day }, { $year }
 month-1 = Jan
 month-2 = Feb
@@ -242,3 +275,4 @@ nav-return-top = Back to top
 
 # power
 wake-reason = Music is playing
+autostart-reason = Open Sonora when you log in

@@ -12,11 +12,11 @@ pub use self::equalizer::equalizer_profile_label;
 pub use self::themes::{ThemeFamily, ThemeOffer, ThemeVariant};
 pub(crate) use self::themes::{is_own_link, read_link as read_theme_link};
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -26,15 +26,15 @@ use gpui::{
     App, Bounds, Context, DisplayId, EventEmitter, Pixels, Size, Subscription, Task, Window,
     WindowBounds, point, px, size,
 };
-use music::lyrics::LOCAL;
-use music::scrobble::Account;
+use lyrics::LOCAL;
 use music::{Codec, Quality, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use storage::Database;
 use ui::{
-    Layout, Look, Mode, Pace, Pin, Rounding, Saver, Sorting, Stillness, ThemeKind, ThemeOverrides,
+    Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Saver, Sorting, Stillness, ThemeKind,
+    ThemeOverrides,
 };
 
 use self::equalizer::Profile;
@@ -75,6 +75,61 @@ impl ConnectName {
             Self::Computer => "settings-spotify-connect-name-computer",
             Self::Custom => "settings-spotify-connect-name-custom",
         }
+    }
+}
+
+/// The small picture on the Discord status's cover. `Provider` is the service the track came
+/// from, `Artist` the track's first artist's picture and `Sonora` the app's icon. Settings saved
+/// before the choice existed read `true` as `Provider` and `false` as `Off`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordBadge {
+    #[default]
+    Off,
+    Provider,
+    Artist,
+    Sonora,
+}
+
+impl DiscordBadge {
+    pub const ALL: [Self; 4] = [Self::Provider, Self::Artist, Self::Sonora, Self::Off];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Provider => "provider",
+            Self::Artist => "artist",
+            Self::Sonora => "sonora",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "settings-discord-badge-off",
+            Self::Provider => "settings-discord-badge-provider",
+            Self::Artist => "settings-discord-badge-artist",
+            Self::Sonora => "common-sonora",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|badge| badge.id() == id)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiscordBadge {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Toggle(bool),
+            Choice(String),
+        }
+        Ok(match Saved::deserialize(deserializer)? {
+            Saved::Toggle(true) => Self::Provider,
+            Saved::Toggle(false) => Self::Off,
+            Saved::Choice(id) => Self::from_id(&id).unwrap_or_default(),
+        })
     }
 }
 
@@ -334,6 +389,10 @@ fn system_font() -> String {
 
 /// How long a save waits after the last change, so a slider drag lands as one write.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
+/// The `app_state` row of the runtime state.
+const RUNTIME: &str = "runtime";
+/// The `app_state` row of the resumed track's position, newer than the runtime state's own.
+const RESUME_POSITION: &str = "resume_position";
 const SAVE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SAVE_RETRIES: usize = 3;
 /// How long the watcher waits for files to go quiet before reading them.
@@ -357,10 +416,10 @@ pub const LYRICS_SOURCES: [&str; 10] = [
     LOCAL,
     "Subsonic",
     "Jellyfin",
+    "Plex",
     "Spotify",
     "YouTube Music",
     "Apple Music",
-    "Musixmatch",
     "LrcLib",
     "Kugou",
     "NetEase",
@@ -393,6 +452,8 @@ struct Values {
     normalisation: bool,
     gapless: bool,
     sponsorblock: bool,
+    /// Whether songs the streaming service marks as made by AI are taken out of the queue.
+    skip_ai_music: bool,
     /// Whether played tracks are kept, sealed, so playing one again downloads nothing.
     keep_tracks: bool,
     /// How many gigabytes the cache of played tracks may take. Downloads do not count.
@@ -439,13 +500,20 @@ struct Values {
     discord_presence: bool,
     discord_name: DiscordName,
     discord_show_paused: bool,
-    discord_badge: bool,
+    discord_badge: DiscordBadge,
     discord_without_details: bool,
+    /// Whether the Discord status names the album on the line under the artist.
+    discord_show_album: bool,
     discord_hide_on_connect: bool,
     discord_sonora_button: bool,
     discord_provider_button: bool,
     artwork_for_local_files: bool,
     discord_upload_covers: bool,
+    /// Whether covers are uploaded to the official cover server rather than
+    /// `discord_cover_server`.
+    discord_cover_official: bool,
+    /// The address of the cover server to upload to instead of the official one, as typed.
+    discord_cover_server: String,
     lyrics_for_local_files: bool,
     /// The output device to play on, as a cpal device id, or `None` to follow the system's
     /// default. Kept while the device is gone, so playback returns to it, and cleared once it is
@@ -479,6 +547,9 @@ struct Values {
     jellyfin_lyrics_offered: bool,
     /// Whether lyrics show anywhere and are looked up at all.
     lyrics_enabled: bool,
+    /// Set once Plex has been added to a list saved before it existed, so a user who turns it
+    /// off afterwards is not given it back.
+    plex_lyrics_offered: bool,
     lyrics_providers: Vec<String>,
     /// Every known lyrics source, the preferred one first. Lyrics of the same kind from two
     /// sources go to the one listed higher.
@@ -489,6 +560,8 @@ struct Values {
     lyrics_prefer_word_synced: bool,
     karaoke_lyrics: bool,
     blur_lyrics: bool,
+    /// Whether lyrics without timing scroll on their own over the length of the song.
+    scroll_plain_lyrics: bool,
     romanized_lyrics: bool,
     panel_lyrics_scale: f32,
     fullscreen_lyrics_scale: f32,
@@ -503,6 +576,9 @@ struct Values {
     update_channel: String,
     close_to_tray: bool,
     tray_icon: bool,
+    /// Whether Sonora starts by itself when the user logs in. `Autostart` keeps the system's
+    /// entry in step with it.
+    launch_at_login: bool,
     stay_awake: bool,
     /// Whether a file handed in by the OS goes straight to the now playing view.
     now_playing_on_file_open: bool,
@@ -523,11 +599,6 @@ struct Values {
     /// Missing system requirements the user asked never to hear about again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     silenced_requirements: Vec<String>,
-    /// Scrobbling accounts as Sonora kept them here before they moved into the accounts folder.
-    /// The first launch that finds one moves it out, and only one that cannot move stays.
-    // TODO(0.52.0): remove this field and the migration that reads it.
-    #[serde(rename = "scrobbling", skip_serializing_if = "BTreeMap::is_empty")]
-    legacy_scrobbling: BTreeMap<String, LegacyScrobbler>,
     /// Linked scrobbling services, by slug, that the user switched off. Their link stays.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     scrobbling_off: BTreeSet<String>,
@@ -535,6 +606,12 @@ struct Values {
     /// scrobble to Last.fm on their own, and with both on every listen is counted twice.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     unscrobbled: BTreeSet<String>,
+    /// The percent of a track that has to play before the play is scrobbled, from 50 to 100.
+    /// Settings shows no control for it, so it is edited by hand.
+    scrobble_percent: u8,
+    /// Whether four minutes of listening scrobble a play however long the track is. Edited by
+    /// hand like `scrobble_percent`.
+    scrobble_four_minutes: bool,
     /// The keys the user chose for shortcuts under Settings, Keybinds, by shortcut id. A shortcut
     /// missing here keeps its defaults, and an empty list leaves it without a key.
     #[serde(
@@ -545,33 +622,28 @@ struct Values {
     appearance: Appearance,
 }
 
-/// A scrobbling account as `settings.json` held it, with its on switch beside the secrets.
-// TODO(0.52.0): remove with `Values::legacy_scrobbling`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct LegacyScrobbler {
-    #[serde(flatten)]
-    pub account: Account,
-    pub enabled: bool,
-}
-
-/// The arrangement of the workspace's player bar, independent of its surface material.
+/// The arrangement of the workspace's player bar, independent of its surface material and of
+/// whether it floats as an island.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerBarLayout {
     #[default]
     Classic,
     Centered,
     Compact,
+    /// The transport, the track over a thin seek line that opens under the pointer, and the
+    /// tools, in one low row.
+    Minimal,
 }
 
 impl PlayerBarLayout {
-    pub const ALL: [Self; 3] = [Self::Classic, Self::Centered, Self::Compact];
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Centered, Self::Compact, Self::Minimal];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Classic => "classic",
             Self::Centered => "centered",
             Self::Compact => "compact",
+            Self::Minimal => "minimal",
         }
     }
 
@@ -581,6 +653,7 @@ impl PlayerBarLayout {
             Self::Classic => "settings-player-bar-classic",
             Self::Centered => "settings-player-bar-centered",
             Self::Compact => "settings-player-bar-compact",
+            Self::Minimal => "settings-player-bar-minimal",
         }
     }
 
@@ -589,7 +662,51 @@ impl PlayerBarLayout {
         match id {
             "centered" => Self::Centered,
             "compact" => Self::Compact,
+            "minimal" => Self::Minimal,
             _ => Self::Classic,
+        }
+    }
+}
+
+/// When the player bar floats over the page as a rounded island rather than running along the
+/// window's foot. The island holds the chosen layout, and a window without room for it keeps
+/// the bar whatever the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayerBarIsland {
+    #[default]
+    Off,
+    /// Only on a vast window, where a bar across the whole foot would stretch thin.
+    Wide,
+    /// As soon as the window has room for the layout as an island.
+    Fits,
+}
+
+impl PlayerBarIsland {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Wide, Self::Fits];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Wide => "wide",
+            Self::Fits => "fits",
+        }
+    }
+
+    /// The segment's Fluent key, resolved by the view when it renders the choice.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "settings-player-bar-island-off",
+            Self::Wide => "settings-player-bar-island-wide",
+            Self::Fits => "settings-player-bar-island-fits",
+        }
+    }
+
+    /// Reads a saved choice, keeping the bar for missing or unknown ones.
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "wide" => Self::Wide,
+            "fits" => Self::Fits,
+            _ => Self::Off,
         }
     }
 }
@@ -645,12 +762,19 @@ struct Appearance {
     visualizer_absolute: bool,
     visualizer_screens: VisualizerScreens,
     player_bar_layout: String,
+    /// When the player bar floats as an island, by its id. See `PlayerBarIsland`.
+    player_bar_island: String,
+    /// Whether the island stands in the middle of the page between the sidebars rather than in
+    /// the middle of the window.
+    player_bar_island_page: bool,
     player_bar_transparent: bool,
     /// Whether the player bar's right clock counts down what is left of the track instead of
     /// showing its length.
     player_bar_time_left: bool,
     icons: String,
     rounding: String,
+    /// How tall table rows stand, by its id. See `RowSize`.
+    row_size: String,
     /// How wide pages stretch on a wide window, by its id. See `PageWidth`.
     page_width: String,
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
@@ -675,8 +799,13 @@ struct Appearance {
     ))]
     window_rounding: String,
     window_controls: bool,
+    /// Whether the window controls Sonora draws are colored dots. Set only in settings.json.
     #[cfg(not(target_os = "macos"))]
     traffic_light_controls: bool,
+    /// Whether the dots swap minimize and maximize, so they keep the order of the plain controls
+    /// with close at the outer edge. Set only in settings.json.
+    #[cfg(not(target_os = "macos"))]
+    traffic_light_reversed: bool,
     controls_on_left: bool,
     reduce_motion: String,
     motion_pace: String,
@@ -731,6 +860,7 @@ impl Default for Values {
             normalisation: false,
             gapless: true,
             sponsorblock: false,
+            skip_ai_music: false,
             keep_tracks: true,
             offline_mode: false,
             cache_gb: crate::vault::CACHE_GB,
@@ -751,13 +881,16 @@ impl Default for Values {
             discord_presence: false,
             discord_name: DiscordName::Sonora,
             discord_show_paused: false,
-            discord_badge: false,
+            discord_badge: DiscordBadge::Off,
             discord_without_details: false,
+            discord_show_album: true,
             discord_hide_on_connect: false,
             discord_sonora_button: true,
             discord_provider_button: true,
             artwork_for_local_files: true,
             discord_upload_covers: true,
+            discord_cover_official: true,
+            discord_cover_server: String::new(),
             lyrics_for_local_files: true,
             output_device: None,
             output_rate: None,
@@ -770,6 +903,7 @@ impl Default for Values {
             subsonic_lyrics_offered: false,
             jellyfin_lyrics_offered: false,
             lyrics_enabled: true,
+            plex_lyrics_offered: false,
             lyrics_provider_priority: lyrics_priority(&[]),
             // Kugou and NetEase, the last two, start switched off.
             lyrics_providers: LYRICS_SOURCES[..8]
@@ -779,6 +913,7 @@ impl Default for Values {
             lyrics_prefer_word_synced: true,
             karaoke_lyrics: true,
             blur_lyrics: true,
+            scroll_plain_lyrics: true,
             romanized_lyrics: true,
             panel_lyrics_scale: DEFAULT_LYRICS_SCALE,
             fullscreen_lyrics_scale: DEFAULT_LYRICS_SCALE,
@@ -789,6 +924,7 @@ impl Default for Values {
             update_channel: String::new(),
             close_to_tray: true,
             tray_icon: true,
+            launch_at_login: false,
             stay_awake: true,
             now_playing_on_file_open: true,
             taskbar_progress: true,
@@ -799,9 +935,10 @@ impl Default for Values {
             hidden_nav: Vec::new(),
             added_nav: Vec::new(),
             silenced_requirements: Vec::new(),
-            legacy_scrobbling: BTreeMap::new(),
             scrobbling_off: BTreeSet::new(),
             unscrobbled: BTreeSet::new(),
+            scrobble_percent: scrobble::Threshold::default().percent,
+            scrobble_four_minutes: scrobble::Threshold::default().full_play,
             keybinds: BTreeMap::new(),
             appearance: Appearance::default(),
         }
@@ -892,26 +1029,55 @@ impl Default for StateValues {
     }
 }
 
-/// The `runtime` row of the `app_state` table: one JSON blob, replaced whole on every save.
-/// Every call goes through one kept connection, because playback saves every few seconds and
-/// opening the database again parses its whole schema each time.
+/// Stages the runtime JSON and resume position for writes through a shared SQLite connection.
+/// Saving the whole runtime state clears the separate position saved before it.
 struct StateStore {
     database: Database,
-    connection: RefCell<Option<rusqlite::Connection>>,
+    /// Held for the whole of a write, so two writers never interleave.
+    connection: Mutex<Option<rusqlite::Connection>>,
+    /// What no writer has taken yet.
+    staged: Mutex<Staged>,
+}
+
+/// The state waiting to be written: the encoded runtime state, and the position the resumed
+/// track has moved to since it was encoded.
+#[derive(Default)]
+struct Staged {
+    runtime: Option<String>,
+    position: Option<f32>,
+}
+
+impl Staged {
+    fn is_empty(&self) -> bool {
+        self.runtime.is_none() && self.position.is_none()
+    }
+
+    /// Puts back what a failed write took, under anything newer staged meanwhile. A newer
+    /// runtime state carries a newer position too.
+    fn restore(&mut self, failed: Staged) {
+        if self.runtime.is_some() {
+            return;
+        }
+        self.runtime = failed.runtime;
+        if self.position.is_none() {
+            self.position = failed.position;
+        }
+    }
 }
 
 impl StateStore {
     fn new(database: Database) -> Self {
         Self {
             database,
-            connection: RefCell::new(None),
+            connection: Mutex::new(None),
+            staged: Mutex::new(Staged::default()),
         }
     }
 
     /// Runs `work` on the kept connection, opening one when there is none. A failure drops the
     /// connection, so the next call starts from a fresh one.
     fn with<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
-        let mut kept = self.connection.borrow_mut();
+        let mut kept = lock(&self.connection);
         let connection = match kept.take() {
             Some(connection) => connection,
             None => self.database.open()?,
@@ -923,34 +1089,72 @@ impl StateStore {
         done
     }
 
+    /// The runtime state, with the resumed track at the position saved after it. A database
+    /// from before the position had a row of its own has the position in the blob alone.
     fn load(&self) -> Result<Option<StateValues>> {
-        let encoded: Option<String> = self.with(|connection| {
-            connection
-                .query_row(
-                    "SELECT value FROM app_state WHERE key = 'runtime'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("cannot read app state")
+        let (encoded, position): (Option<String>, Option<String>) = self.with(|connection| {
+            let value = |key: &str| {
+                connection
+                    .query_row(
+                        "SELECT value FROM app_state WHERE key = ?",
+                        params![key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("cannot read app state")
+            };
+            Ok((value(RUNTIME)?, value(RESUME_POSITION)?))
         })?;
-        encoded
-            .map(|encoded| serde_json::from_str(&encoded).context("cannot decode app state"))
-            .transpose()
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let mut state: StateValues =
+            serde_json::from_str(&encoded).context("cannot decode app state")?;
+        if let (Some(resume), Some(position)) = (
+            state.resume.as_mut(),
+            position.and_then(|position| position.parse().ok()),
+        ) {
+            resume.position = position;
+        }
+        Ok(Some(state))
     }
 
-    fn save(&self, state: &StateValues) -> Result<()> {
+    /// Encodes `state` as the next value to write, replacing one no writer has taken yet. It
+    /// carries the position, so a position staged before it is dropped.
+    fn stage(&self, state: &StateValues) -> Result<()> {
         let encoded = serde_json::to_string(state).context("cannot encode app state")?;
-        self.with(|connection| {
-            connection
-                .execute(
-                    "INSERT INTO app_state (key, value) VALUES ('runtime', ?)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![encoded],
-                )
-                .context("cannot save app state")
-        })?;
+        *lock(&self.staged) = Staged {
+            runtime: Some(encoded),
+            position: None,
+        };
         Ok(())
+    }
+
+    /// Stages where the resumed track has moved to, without encoding the rest of the state.
+    fn stage_position(&self, position: f32) {
+        lock(&self.staged).position = Some(position);
+    }
+
+    /// Takes the latest staged values while holding the connection and writes them in order.
+    /// A failed write leaves values staged unless newer ones arrived, and the UI thread calls this only on quit.
+    fn write_staged(&self) -> Result<()> {
+        self.with(|connection| {
+            let staged = std::mem::take(&mut *lock(&self.staged));
+            if staged.is_empty() {
+                return Ok(());
+            }
+            let written = write_state(connection, &staged);
+            if written.is_err() {
+                lock(&self.staged).restore(staged);
+            }
+            written.context("cannot save app state")
+        })
+    }
+
+    #[cfg(test)]
+    fn save(&self, state: &StateValues) -> Result<()> {
+        self.stage(state)?;
+        self.write_staged()
     }
 }
 
@@ -966,10 +1170,13 @@ impl Default for Appearance {
             visualizer_absolute: false,
             visualizer_screens: VisualizerScreens::default(),
             player_bar_layout: PlayerBarLayout::default().id().to_owned(),
+            player_bar_island: PlayerBarIsland::default().id().to_owned(),
+            player_bar_island_page: true,
             player_bar_transparent: true,
             player_bar_time_left: false,
             icons: icons::BASE.to_owned(),
             rounding: Rounding::Rounded.id().to_owned(),
+            row_size: RowSize::default().id().to_owned(),
             page_width: PageWidth::default().id().to_owned(),
             blur: true,
             blur_window: true,
@@ -987,6 +1194,8 @@ impl Default for Appearance {
             window_controls: true,
             #[cfg(not(target_os = "macos"))]
             traffic_light_controls: false,
+            #[cfg(not(target_os = "macos"))]
+            traffic_light_reversed: false,
             controls_on_left: false,
             reduce_motion: Stillness::default().id().to_owned(),
             motion_pace: Pace::default().id().to_owned(),
@@ -1008,9 +1217,13 @@ pub struct AppSettings {
     themes: Vec<ThemeVariant>,
     /// The bundled themes and `themes`, grouped the way the Appearance page lists them.
     families: Vec<ThemeFamily>,
-    store: StateStore,
+    store: Arc<StateStore>,
     save: Option<Task<()>>,
     save_state: Option<Task<()>>,
+    /// The debounced write of the resumed track's position alone.
+    save_position: Option<Task<()>>,
+    /// Set from a runtime state change until the debounce stages it for writing.
+    state_changed: bool,
     watch: Option<Subscription>,
     writable: bool,
     /// What `settings.json` held when it was last read or written, so the watcher can tell our
@@ -1053,18 +1266,25 @@ impl AppSettings {
         let (values, writable, disk, broken) = match parsed {
             Some((Ok(values), bytes)) => (values.settled(), writable, Some(bytes), None),
             Some((Err(_), bytes)) if empty_settings(&bytes) => {
-                (Values::default().settled(), writable, Some(bytes), None)
+                let values = Values {
+                    subsonic_lyrics_offered: true,
+                    jellyfin_lyrics_offered: true,
+                    plex_lyrics_offered: true,
+                    ..Values::default()
+                };
+                (values.settled(), writable, Some(bytes), None)
             }
             Some((Err(error), _)) => {
                 log::warn!("settings: cannot parse {}: {error}", path.display());
                 (Values::default().settled(), false, None, Some(error.line()))
             }
-            // The default provider list already has Subsonic and Jellyfin, so a fresh install marks
-            // them offered and a user who turns one off does not get it back on the next launch.
+            // The default provider list already has Subsonic, Jellyfin and Plex, so a fresh install
+            // marks them offered and a user who turns one off does not get it back on the next launch.
             None => {
                 let values = Values {
                     subsonic_lyrics_offered: true,
                     jellyfin_lyrics_offered: true,
+                    plex_lyrics_offered: true,
                     ..Values::default()
                 };
                 (values.settled(), writable, None, None)
@@ -1088,9 +1308,11 @@ impl AppSettings {
             path,
             themes,
             families,
-            store,
+            store: Arc::new(store),
             save: None,
             save_state: None,
+            save_position: None,
+            state_changed: false,
             watch: None,
             writable,
             disk,
@@ -1128,6 +1350,10 @@ impl AppSettings {
 
     pub fn sponsorblock(&self) -> bool {
         self.values.sponsorblock
+    }
+
+    pub fn skip_ai_music(&self) -> bool {
+        self.values.skip_ai_music
     }
 
     pub fn keep_tracks(&self) -> bool {
@@ -1190,8 +1416,8 @@ impl AppSettings {
         self.values.discord_show_paused
     }
 
-    /// Whether the Discord status carries the badge of the provider the track came from.
-    pub fn discord_badge(&self) -> bool {
+    /// Which small picture the Discord status carries on its cover.
+    pub fn discord_badge(&self) -> DiscordBadge {
         self.values.discord_badge
     }
 
@@ -1204,6 +1430,11 @@ impl AppSettings {
     /// Whether the Discord status leaves the track out and only says that music is playing.
     pub fn discord_without_details(&self) -> bool {
         self.values.discord_without_details
+    }
+
+    /// Whether the Discord status names the album on the line under the artist.
+    pub fn discord_show_album(&self) -> bool {
+        self.values.discord_show_album
     }
 
     /// Whether the Discord status carries a button that opens the Sonora project page.
@@ -1226,6 +1457,16 @@ impl AppSettings {
     /// a temporary public host, so the Discord status can show it. On unless the user turns it off.
     pub fn discord_upload_covers(&self) -> bool {
         self.values.discord_upload_covers
+    }
+
+    /// Whether covers are uploaded to the official cover server.
+    pub fn discord_cover_official(&self) -> bool {
+        self.values.discord_cover_official
+    }
+
+    /// The address of the cover server to use instead of the official one, as typed.
+    pub fn discord_cover_server(&self) -> &str {
+        &self.values.discord_cover_server
     }
 
     pub fn lyrics_for_local_files(&self) -> bool {
@@ -1319,6 +1560,10 @@ impl AppSettings {
         self.values.blur_lyrics
     }
 
+    pub fn scroll_plain_lyrics(&self) -> bool {
+        self.values.scroll_plain_lyrics
+    }
+
     pub fn romanized_lyrics(&self) -> bool {
         self.values.romanized_lyrics
     }
@@ -1363,6 +1608,16 @@ impl AppSettings {
         self.values.tray_icon
     }
 
+    pub fn launch_at_login(&self) -> bool {
+        self.values.launch_at_login
+    }
+
+    /// Whether the values come from a `settings.json` Sonora can save to. It is false while the
+    /// file cannot be read or does not parse, when defaults stand in for what the user chose.
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+
     /// Whether music keeps the system awake and, in fullscreen, the display.
     pub fn stay_awake(&self) -> bool {
         self.values.stay_awake
@@ -1389,10 +1644,17 @@ impl AppSettings {
         !self.values.scrobbling_off.contains(service)
     }
 
-    /// The scrobbling accounts an older Sonora left in `settings.json`, keyed by service slug.
-    // TODO(0.52.0): remove with `Values::legacy_scrobbling`.
-    pub(crate) fn legacy_scrobbling(&self) -> &BTreeMap<String, LegacyScrobbler> {
-        &self.values.legacy_scrobbling
+    /// How much of a track has to play before it is scrobbled, with the percent held within
+    /// [`scrobble::PERCENT_RANGE`] whatever a hand-edited settings file says.
+    pub fn scrobble_threshold(&self) -> scrobble::Threshold {
+        let range = scrobble::PERCENT_RANGE;
+        scrobble::Threshold {
+            percent: self
+                .values
+                .scrobble_percent
+                .clamp(*range.start(), *range.end()),
+            full_play: self.values.scrobble_four_minutes,
+        }
     }
 
     pub fn sidebar_width(&self) -> f32 {
@@ -1513,9 +1775,26 @@ impl AppSettings {
         self.values.appearance.adaptive_theme
     }
 
-    /// The arrangement of the workspace's playback controls. Unknown saved ids use Classic.
+    /// The arrangement of the workspace's playback controls. Unknown saved ids use Classic, and
+    /// so does Compact while the bar may float as an island, which is as low in every layout.
+    /// Compact stays saved and comes back once the island is off.
     pub fn player_bar_layout(&self) -> PlayerBarLayout {
-        PlayerBarLayout::from_id(&self.values.appearance.player_bar_layout)
+        match PlayerBarLayout::from_id(&self.values.appearance.player_bar_layout) {
+            PlayerBarLayout::Compact if self.player_bar_island() != PlayerBarIsland::Off => {
+                PlayerBarLayout::Classic
+            }
+            layout => layout,
+        }
+    }
+
+    /// When the player bar floats as an island. Unknown saved ids keep the bar.
+    pub fn player_bar_island(&self) -> PlayerBarIsland {
+        PlayerBarIsland::from_id(&self.values.appearance.player_bar_island)
+    }
+
+    /// Whether the island stands in the middle of the page rather than of the window.
+    pub fn player_bar_island_page(&self) -> bool {
+        self.values.appearance.player_bar_island_page
     }
 
     /// Whether the listener asked for a see-through player bar. What the bar does is
@@ -1584,6 +1863,11 @@ impl AppSettings {
         &self.values.appearance.rounding
     }
 
+    /// How tall table rows stand. An unknown saved id reads as standard.
+    pub fn row_size(&self) -> RowSize {
+        RowSize::from_id(&self.values.appearance.row_size)
+    }
+
     /// How wide pages stretch on a wide window. An unknown saved id reads as centred.
     pub fn page_width(&self) -> PageWidth {
         PageWidth::from_id(&self.values.appearance.page_width)
@@ -1623,6 +1907,7 @@ impl AppSettings {
         Look {
             kind: ThemeKind::from_id(self.theme()),
             rounding: Rounding::from_id(self.rounding()),
+            rows: self.row_size(),
             font: self.font_size(),
             transparent: self.transparent(),
             transparency: self.transparency(),
@@ -1663,6 +1948,12 @@ impl AppSettings {
     #[cfg(not(target_os = "macos"))]
     pub fn traffic_light_controls(&self) -> bool {
         self.values.appearance.traffic_light_controls
+    }
+
+    /// Whether the traffic light controls swap minimize and maximize.
+    #[cfg(not(target_os = "macos"))]
+    pub fn traffic_light_reversed(&self) -> bool {
+        self.values.appearance.traffic_light_reversed
     }
 
     pub fn controls_on_left(&self) -> bool {
@@ -1791,6 +2082,11 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_skip_ai_music(&mut self, skip: bool, cx: &mut Context<Self>) {
+        self.values.skip_ai_music = skip;
+        self.schedule_save(cx);
+    }
+
     pub fn set_keep_tracks(&mut self, keep_tracks: bool, cx: &mut Context<Self>) {
         self.values.keep_tracks = keep_tracks;
         self.schedule_save(cx);
@@ -1866,8 +2162,8 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
-    pub fn set_discord_badge(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.values.discord_badge = enabled;
+    pub fn set_discord_badge(&mut self, badge: DiscordBadge, cx: &mut Context<Self>) {
+        self.values.discord_badge = badge;
         self.schedule_save(cx);
     }
 
@@ -1878,6 +2174,11 @@ impl AppSettings {
 
     pub fn set_discord_without_details(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.values.discord_without_details = enabled;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_discord_show_album(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.values.discord_show_album = enabled;
         self.schedule_save(cx);
     }
 
@@ -1898,6 +2199,19 @@ impl AppSettings {
 
     pub fn set_discord_upload_covers(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.values.discord_upload_covers = enabled;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_discord_cover_official(&mut self, official: bool, cx: &mut Context<Self>) {
+        self.values.discord_cover_official = official;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_discord_cover_server(&mut self, server: String, cx: &mut Context<Self>) {
+        if self.values.discord_cover_server == server {
+            return;
+        }
+        self.values.discord_cover_server = server;
         self.schedule_save(cx);
     }
 
@@ -1963,6 +2277,11 @@ impl AppSettings {
 
     pub fn set_blur_lyrics(&mut self, blur: bool, cx: &mut Context<Self>) {
         self.values.blur_lyrics = blur;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_scroll_plain_lyrics(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        self.values.scroll_plain_lyrics = scroll;
         self.schedule_save(cx);
     }
 
@@ -2040,6 +2359,11 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_launch_at_login(&mut self, launch_at_login: bool, cx: &mut Context<Self>) {
+        self.values.launch_at_login = launch_at_login;
+        self.schedule_save(cx);
+    }
+
     pub fn set_stay_awake(&mut self, stay_awake: bool, cx: &mut Context<Self>) {
         self.values.stay_awake = stay_awake;
         self.schedule_save(cx);
@@ -2074,36 +2398,18 @@ impl AppSettings {
         }
     }
 
-    /// Drops the legacy accounts that now live in the accounts folder, keeping the on switch of
-    /// each. `moved` pairs a service slug with whether it was on.
-    // TODO(0.52.0): remove with `Values::legacy_scrobbling`.
-    pub(crate) fn forget_legacy_scrobbling(
-        &mut self,
-        moved: &[(String, bool)],
-        cx: &mut Context<Self>,
-    ) {
-        if moved.is_empty() {
-            return;
-        }
-        for (service, enabled) in moved {
-            self.values.legacy_scrobbling.remove(service);
-            if !enabled {
-                self.values.scrobbling_off.insert(service.clone());
-            }
-        }
-        self.schedule_save(cx);
-    }
-
     pub fn table(&self, table: &str) -> Layout {
         self.state.tables.get(table).cloned().unwrap_or_default()
     }
 
+    /// Saves quietly: a column drag calls this on every move, and the table already shows the
+    /// layout it hands in, while waking every settings observer would rebuild far more.
     pub fn set_table(&mut self, table: &str, layout: Layout, cx: &mut Context<Self>) {
         if self.state.tables.get(table) == Some(&layout) {
             return;
         }
         self.state.tables.insert(table.to_owned(), layout);
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
     pub fn view_or(&self, table: &str, fallback: Mode) -> Mode {
@@ -2164,7 +2470,8 @@ impl AppSettings {
         self.state.resume.as_ref()
     }
 
-    /// Records where playback picks up on the next launch. See `carry` for what survives.
+    /// Records where playback picks up on the next launch. See `carry` for what survives. Saves
+    /// quietly, since only startup reads it and every queue edit and track change calls this.
     pub fn set_resume(&mut self, resume: Option<Resume>, cx: &mut Context<Self>) {
         let mut resume = resume;
         if let Some(next) = resume.as_mut() {
@@ -2174,10 +2481,11 @@ impl AppSettings {
             return;
         }
         self.state.resume = resume;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
-    /// Saves quietly, since playback calls this on every position tick.
+    /// Saves quietly, since playback calls this every few seconds while it plays. Only the
+    /// position is written, not the whole state with the queue it carries.
     pub fn set_resume_position(&mut self, position: f32, cx: &mut Context<Self>) {
         let Some(resume) = self.state.resume.as_mut() else {
             return;
@@ -2186,7 +2494,24 @@ impl AppSettings {
             return;
         }
         resume.position = position;
-        self.save_state_quietly(cx);
+        // a whole save on its way carries the position with the rest
+        if self.state_changed {
+            return;
+        }
+        self.store.stage_position(position);
+        self.save_position = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok(store) = this.update(cx, |this, _| this.store.clone()) else {
+                return;
+            };
+            let written = cx
+                .background_executor()
+                .spawn(async move { store.write_staged() })
+                .await;
+            if let Err(error) = written {
+                log::error!("settings: cannot save the resume position: {error:#}");
+            }
+        }));
     }
 
     /// Pins at `gap`, a slot counted among the pins of the providers in `slugs`. An existing pin
@@ -2212,16 +2537,28 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
+    /// Saves quietly: a drag of the edge calls this on every move, and the sidebar holds its
+    /// own width and fold while it runs, reading these only when it is built.
     pub fn set_sidebar(&mut self, width: f32, open: bool, rail: bool, cx: &mut Context<Self>) {
+        if self.state.sidebar_width == width
+            && self.state.sidebar_open == open
+            && self.state.sidebar_rail == rail
+        {
+            return;
+        }
         self.state.sidebar_width = width;
         self.state.sidebar_open = open;
         self.state.sidebar_rail = rail;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
+    /// Saves quietly, for the same reason as `set_sidebar`.
     pub fn set_sidebar_right_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.state.sidebar_right_width == width {
+            return;
+        }
         self.state.sidebar_right_width = width;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
     pub fn set_sidebar_right_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -2496,6 +2833,17 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    /// Applies when the player bar floats as an island and saves it.
+    pub fn set_player_bar_island(&mut self, island: PlayerBarIsland, cx: &mut Context<Self>) {
+        self.values.appearance.player_bar_island = island.id().to_owned();
+        self.schedule_save(cx);
+    }
+
+    pub fn set_player_bar_island_page(&mut self, page: bool, cx: &mut Context<Self>) {
+        self.values.appearance.player_bar_island_page = page;
+        self.schedule_save(cx);
+    }
+
     /// Lets the page scroll under the player bar, or restores the solid bar below the page.
     pub fn set_player_bar_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
         self.values.appearance.player_bar_transparent = transparent;
@@ -2552,6 +2900,11 @@ impl AppSettings {
 
     pub fn set_rounding(&mut self, rounding: impl Into<String>, cx: &mut Context<Self>) {
         self.values.appearance.rounding = rounding.into();
+        self.schedule_save(cx);
+    }
+
+    pub fn set_row_size(&mut self, rows: RowSize, cx: &mut Context<Self>) {
+        self.values.appearance.row_size = rows.id().to_owned();
         self.schedule_save(cx);
     }
 
@@ -2636,12 +2989,6 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn set_traffic_light_controls(&mut self, traffic_light: bool, cx: &mut Context<Self>) {
-        self.values.appearance.traffic_light_controls = traffic_light;
-        self.schedule_save(cx);
-    }
-
     pub fn set_controls_on_left(&mut self, left: bool, cx: &mut Context<Self>) {
         self.values.appearance.controls_on_left = left;
         self.schedule_save(cx);
@@ -2680,7 +3027,8 @@ impl AppSettings {
             return;
         }
         self.state.window = Some(frame);
-        self.schedule_state_save(cx);
+        // Nothing draws the stored frame, so a move or resize wakes no observer.
+        self.save_state_quietly(cx);
     }
 
     /// Wakes observers and debounces a `settings.json` write.
@@ -2715,18 +3063,51 @@ impl AppSettings {
         self.save_state_quietly(cx);
     }
 
-    /// Debounces a `state.sqlite` write without waking settings observers.
+    /// Debounces a `state.sqlite` write without waking settings observers. The state is encoded
+    /// on the UI thread and written on a background one.
     fn save_state_quietly(&mut self, cx: &mut Context<Self>) {
+        self.state_changed = true;
         self.save_state = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            this.update(cx, |this, _| this.save_state_now()).ok();
+            let Ok(store) = this.update(cx, |this, _| this.stage_state()) else {
+                return;
+            };
+            // Should a newer save drop this task before the write runs, the value stays staged
+            // and that save writes it.
+            let written = cx
+                .background_executor()
+                .spawn(async move { store.write_staged() })
+                .await;
+            if let Err(error) = written {
+                log::error!("settings: cannot save app state: {error:#}");
+            }
         }));
     }
 
-    fn save_state_now(&self) {
-        if let Err(error) = self.store.save(&self.state) {
+    /// Stages the current runtime state for the next write and hands back the store to write it.
+    fn stage_state(&mut self) -> Arc<StateStore> {
+        self.state_changed = false;
+        if let Err(error) = self.store.stage(&self.state) {
             log::error!("settings: cannot save app state: {error:#}");
         }
+        self.store.clone()
+    }
+
+    /// Writes any runtime state not yet on disk before the app exits, waiting for a write
+    /// already under way.
+    pub fn save_state_on_quit(&mut self, cx: &mut Context<Self>) {
+        cx.on_app_quit(|this, _| {
+            this.save_state = None;
+            this.save_position = None;
+            if this.state_changed {
+                this.stage_state();
+            }
+            if let Err(error) = this.store.write_staged() {
+                log::error!("settings: cannot save app state on quit: {error:#}");
+            }
+            std::future::ready(())
+        })
+        .detach();
     }
 
     /// Tells the user that `settings.json` could not be written, once per run of failed saves.
@@ -2917,12 +3298,22 @@ impl AppSettings {
                 }
             }
         }));
-        trigger.send(FileChanges::ALL).ok();
+        // An edit made between `load` and the watch would go unseen, and app saves would then
+        // refuse to overwrite it. Reading the one settings file again is a byte comparison when
+        // nothing changed. The themes are not read again: they cost far more, and a missed edit
+        // there only shows at the next one.
+        trigger
+            .send(FileChanges {
+                settings: true,
+                themes: false,
+            })
+            .ok();
     }
 
     /// Reloads changed sources together so a theme and its selection appear at once.
     fn reload_files(&mut self, changed: FileChanges, cx: &mut Context<Self>) -> FileChanges {
         let previous_theme = self.theme_overrides();
+        let was_writable = self.writable;
         let (themes_changed, themes_retry) = if changed.themes {
             let loaded = themes::load(&themes_path(&self.path), &self.themes);
             let different = loaded.themes != self.themes;
@@ -2942,7 +3333,8 @@ impl AppSettings {
         if settings_changed || previous_theme != self.theme_overrides() {
             cx.emit(Reloaded);
         }
-        if themes_changed || settings_changed {
+        // a file that recovers by being emptied or deleted changes no value but unblocks observers
+        if themes_changed || settings_changed || self.writable != was_writable {
             cx.notify();
         }
         FileChanges {
@@ -3070,6 +3462,7 @@ fn offer_new_lyrics(mut values: Values) -> Values {
     let sources = [
         (&mut values.subsonic_lyrics_offered, "Subsonic"),
         (&mut values.jellyfin_lyrics_offered, "Jellyfin"),
+        (&mut values.plex_lyrics_offered, "Plex"),
     ];
     for (offered, name) in sources {
         if !*offered {
@@ -3201,28 +3594,10 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
     if let Some(previous) =
         previous.filter(|previous| serde_json::from_slice::<Values>(json(previous)).is_ok())
     {
-        write_settings(
-            &path.with_file_name("sonora.backup.json"),
-            &without_scrobbling(previous),
-        )
-        .context("cannot back up settings")?;
+        write_settings(&path.with_file_name("sonora.backup.json"), previous)
+            .context("cannot back up settings")?;
     }
     write_settings(path, bytes)
-}
-
-/// Settings without the scrobbling accounts an older Sonora kept in them, so the backup of the
-/// file they are moved out of does not keep a copy. Settings without them come back unchanged.
-// TODO(0.52.0): remove with `Values::legacy_scrobbling` and back up `previous` as it is.
-fn without_scrobbling(previous: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let Ok(mut values) =
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(json(previous))
-    else {
-        return previous.into();
-    };
-    if values.remove("scrobbling").is_none() {
-        return previous.into();
-    }
-    serde_json::to_vec_pretty(&values).map_or_else(|_| previous.into(), Into::into)
 }
 
 /// Replaces settings with a synced file beside the destination, so an interrupted save leaves
@@ -3274,6 +3649,37 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
     }
     Ok(())
+}
+
+/// Writes the staged runtime state and position in one transaction. The runtime state carries
+/// the position it was encoded with, so it drops the position's own row, and a position staged
+/// after it goes over it.
+fn write_state(connection: &rusqlite::Connection, staged: &Staged) -> rusqlite::Result<()> {
+    let transaction = connection.unchecked_transaction()?;
+    let put = |key: &str, value: &str| {
+        transaction.execute(
+            "INSERT INTO app_state (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+    };
+    if let Some(runtime) = &staged.runtime {
+        put(RUNTIME, runtime)?;
+        transaction.execute(
+            "DELETE FROM app_state WHERE key = ?",
+            params![RESUME_POSITION],
+        )?;
+    }
+    if let Some(position) = staged.position {
+        put(RESUME_POSITION, &position.to_string())?;
+    }
+    transaction.commit()
+}
+
+/// Locks `mutex` even after a panic elsewhere poisoned it, since neither the kept connection nor
+/// the staged text is ever left half changed.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn settings_path() -> PathBuf {
@@ -3446,8 +3852,6 @@ fn place_lyrics_provider(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
     use crate::queue::Stub;
     use ui::PinKind;
@@ -3457,11 +3861,10 @@ mod tests {
         let values: Values = serde_json::from_str("{}").unwrap();
         assert!(values.taskbar_progress);
 
-        let root = scratch("taskbar-progress");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"taskbar_progress": false}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert!(!settings.taskbar_progress());
     }
@@ -3474,10 +3877,9 @@ mod tests {
             PageWidth::Centered
         );
 
-        let root = scratch("page-width-default");
-        fs::create_dir_all(&root).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
-        let settings = AppSettings::load_from(root.join("settings.json"), store);
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(root.path().join("settings.json"), store);
         assert_eq!(settings.page_width(), PageWidth::Centered);
     }
 
@@ -3486,29 +3888,27 @@ mod tests {
         assert_eq!(PageWidth::from_id("wide"), PageWidth::Wide);
         assert_eq!(PageWidth::from_id("bogus"), PageWidth::Centered);
 
-        let root = scratch("page-width-wide");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert_eq!(settings.page_width(), PageWidth::Wide);
     }
 
     #[test]
     fn page_width_survives_a_restart() {
-        let root = scratch("page-width-restart");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let before = AppSettings::load_from(path.clone(), store);
         assert_eq!(before.page_width(), PageWidth::Wide);
 
         // Write what a save would write, then load again as a fresh launch does.
         let saved = serde_json::to_vec(&before.values).unwrap();
         fs::write(&path, saved).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert_eq!(after.page_width(), PageWidth::Wide);
     }
@@ -3522,10 +3922,10 @@ mod tests {
                 LOCAL,
                 "Subsonic",
                 "Jellyfin",
+                "Plex",
                 "Spotify",
                 "YouTube Music",
                 "Apple Music",
-                "Musixmatch",
                 "LrcLib",
                 "Kugou",
                 "NetEase"
@@ -3551,7 +3951,7 @@ mod tests {
     fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
         let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
         assert_eq!(order[0], "LrcLib");
-        assert_eq!(order.len(), 10);
+        assert_eq!(order.len(), LYRICS_SOURCES.len());
         assert!(!order.iter().any(|name| name == "unknown"));
         assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
     }
@@ -3607,7 +4007,7 @@ mod tests {
             provider: provider.to_owned(),
             position,
             current: Some(Stub {
-                id: playing.to_owned(),
+                id: playing.into(),
                 ..Stub::default()
             }),
             ..Resume::default()
@@ -3713,20 +4113,11 @@ mod tests {
         }
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "sonora-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
-
     #[test]
     fn runtime_state_round_trips_through_sqlite() {
-        let root = scratch("state");
-        let path = root.join("state.sqlite");
-        let store = StateStore::new(Database::at(path.clone()));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.sqlite");
+        let store = StateStore::new(Database::at(path));
         let state = StateValues {
             volume: 0.2,
             provider: "youtube".to_owned(),
@@ -3742,10 +4133,6 @@ mod tests {
         assert_eq!(loaded.provider, "youtube");
         assert!(loaded.sidebar_right_open);
         assert_eq!(loaded.pinned.len(), 1);
-
-        drop(store);
-        fs::remove_file(path).expect("test database is removed");
-        fs::remove_dir(root).expect("test directory is removed");
     }
 
     fn ids(pinned: &[Held]) -> Vec<&str> {

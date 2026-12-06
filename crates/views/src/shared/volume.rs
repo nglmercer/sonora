@@ -1,7 +1,7 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, MouseUpEvent, Pixels, ScrollWheelEvent, Window, deferred, div, px, relative,
+    Context, Entity, MouseUpEvent, Pixels, ScrollEvent, Window, deferred, div, px, relative,
 };
 use i18n::t;
 use state::Playback;
@@ -70,7 +70,7 @@ pub(crate) trait VolumeHost: Sized + 'static {
 /// Turns the volume by one notch for each step of the wheel, and keeps the wheel from the page.
 pub(crate) fn turn_volume<V: VolumeHost>(
     host: &mut V,
-    event: &ScrollWheelEvent,
+    event: &ScrollEvent,
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
@@ -104,6 +104,8 @@ pub(crate) fn volume_slider<V: VolumeHost>(
     let empty = theme.muted_foreground.opacity(0.3);
     let level = playback.read(cx).shown_volume(cx);
     let muted = playback.read(cx).muted(cx);
+    // Hover and drag alike show the current level over the thumb, not the level under the
+    // pointer the way the seek bar shows a time.
     let bubble = (over.is_some() || held).then(|| (level, percent(level)));
 
     div()
@@ -114,12 +116,13 @@ pub(crate) fn volume_slider<V: VolumeHost>(
         .flex_none()
         .items_center()
         .gap_1()
-        .on_scroll_wheel(cx.listener(turn_volume))
+        .on_scroll(cx.listener(turn_volume))
         .child(
             Button::new("volume")
                 .ghost()
                 .small()
                 .icon(volume_icon(level))
+                .snapping()
                 .tooltip_above(match muted {
                     true => "player-unmute",
                     false => "player-mute",
@@ -181,7 +184,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
         .relative()
         .flex()
         .flex_none()
-        .on_scroll_wheel(cx.listener(turn_volume))
+        .on_scroll(cx.listener(turn_volume))
         .child(
             div()
                 .id("volume-hover")
@@ -195,6 +198,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                         .when(frosted, Button::frosted)
                         .small()
                         .icon(volume_icon(level))
+                        .snapping()
                         // No tooltip: it would sit over the slider rising from the same spot,
                         // so the button carries its name for screen readers alone.
                         .name(match muted {
@@ -231,7 +235,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                     true => this.bg(theme.popover.opacity(GLASS_FILL)),
                     false => this.bg(theme.popover),
                 })
-                .on_scroll_wheel(cx.listener(turn_volume))
+                .on_scroll(cx.listener(turn_volume))
                 .on_hover(cx.listener(|this: &mut V, hovering: &bool, _, cx| {
                     this.volume().over_panel = *hovering;
                     cx.notify();
@@ -273,7 +277,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                     .pb(theme.metrics.control_small + px(GAP) * 2.)
                     .flex()
                     .justify_center()
-                    .on_scroll_wheel(cx.listener(turn_volume))
+                    .on_scroll(cx.listener(turn_volume))
                     .on_hover(cx.listener(|this: &mut V, hovering: &bool, _, cx| {
                         this.volume().over_zone = *hovering;
                         cx.notify();

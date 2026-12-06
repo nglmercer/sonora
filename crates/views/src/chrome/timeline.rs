@@ -1,16 +1,33 @@
+use std::time::Duration;
+
 use ui::ActiveTheme as _;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, Global, MouseUpEvent, Pixels, Point, Render, SharedString, Window,
-    canvas, div,
+    App, Context, Entity, EventEmitter, Global, MouseUpEvent, Pixels, Point, Render, SharedString,
+    Window, canvas, div,
 };
 use i18n::t;
 use state::{AppSettings, Playback, Sonora};
 use ui::{Scrubber, ScrubberState, clock, tabular};
 
+use crate::chrome::player_bar::LINE_DROP;
 use crate::shared::transport::{clock_ems, end_clock, fraction, moved};
+
+/// How thick the slim seek line draws at rest and wide open, as multiples of the usual track.
+const ISLAND_THIN: f32 = 0.6;
+const ISLAND_THICK: f32 = 1.5;
+/// How far above the bottom of the seek row the slim line's clocks stand, in pads: just over the
+/// open line, whose middle is the row's.
+const CLOCK_LIFT: f32 = 2.25;
+/// The seek bar's track and thumb in pads, as `ui::Scrubber` draws them.
+const TRACK: f32 = 0.5;
+const THUMB: f32 = 1.5;
+/// How many pixels the seek bar may move in a second of playback for it to step only when the
+/// clocks turn over. A slower bar moves at most this far a second late, which reads the same and
+/// halves the frames a playing track draws. A faster one keeps stepping on every position report.
+const STEP_WITH_CLOCKS: f32 = 3.;
 
 /// The window y of the middle of the seek line as the player bar last painted it.
 #[derive(Default)]
@@ -18,9 +35,11 @@ struct SeekLine(Option<Pixels>);
 
 impl Global for SeekLine {}
 
-/// The player bar's elapsed clock, seek bar and remaining or total clock. It follows the
-/// position on its own and redraws only when a clock reads differently or the bar would move by
-/// a device pixel, so the rest of the player bar does not draw on every position report.
+/// The player bar's elapsed clock, seek bar and remaining or total clock. Along the slim line of
+/// the island and the minimal row the clocks stand above the line instead and show only while
+/// it is open. It follows the position on its own and redraws only when a clock reads
+/// differently or the bar would move by a device pixel. Each redraw renders the player bar and
+/// its ancestors too, so position reports that change nothing draw no frame.
 pub(crate) struct Timeline {
     playback: Entity<Playback>,
     settings: Entity<AppSettings>,
@@ -34,10 +53,23 @@ pub(crate) struct Timeline {
     scale: f32,
     /// What the last render drew, so a report that changes none of it draws nothing.
     drawn: Option<Drawn>,
+    /// How far the slim seek line has opened, from 0 for a thin bare line to 1 for a thick one
+    /// with both clocks above it. `None` for the full seek bar, with the clocks at either end.
+    spread: Option<f32>,
+    /// Whether the row leaves no room over the line for the bubble's usual height, so it rests
+    /// on the thumb instead.
+    low: bool,
 }
 
+/// Tells that a drag on the seek bar has let go and sought, with where the pointer was.
+pub(crate) struct Released(pub Point<Pixels>);
+
+impl EventEmitter<Released> for Timeline {}
+
 /// What a position report can change on the timeline: the seconds both clocks read, and how
-/// far along the bar is in device pixels.
+/// far along the bar is in device pixels. The time left counts only while the right clock shows
+/// it. A slow bar counts only whole seconds of the position, so its fill changes on the same
+/// report as the elapsed clock rather than between them.
 #[derive(Clone, Copy, PartialEq)]
 struct Drawn {
     elapsed: u64,
@@ -67,14 +99,58 @@ impl Timeline {
             over: None,
             scale: 1.,
             drawn: None,
+            spread: None,
+            low: false,
         }
+    }
+
+    /// Draws the slim seek line opened as far as `spread` says, or the full seek bar for `None`.
+    /// `low` rests the bubble on the thumb, for a row with no room over the line. It redraws
+    /// only when either changes.
+    pub fn spread(&mut self, spread: Option<f32>, low: bool, cx: &mut Context<Self>) {
+        if self.spread != spread || self.low != low {
+            self.spread = spread;
+            self.low = low;
+            cx.notify();
+        }
+    }
+
+    /// Forgets where the pointer rested over the seek bar once it has left the player bar, so the
+    /// bubble does not outlive it, even when the island slides out from under a still pointer and
+    /// hands on no last move. A drag keeps its own place in `pending`.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.over.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether the pointer rests over the seek bar, as of the last move the player bar handed on.
+    pub fn over_seek(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// Whether `position` lies on the seek bar.
+    pub fn on_seek(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.seek
+            .hovered(position, cx.theme().metrics.pad)
+            .is_some()
+    }
+
+    /// Whether a drag on the seek bar is going on.
+    pub fn dragging(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Follows the pointer over the player bar, which shows the bubble while it is over the
     /// seek bar. The bar hands every move on, so leaving the seek bar for the rest of the bar
     /// hides it.
     pub fn hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let over = self.seek.hovered(position, cx.theme().metrics.pad);
+        // a station has no time to point at, so its line answers no pointer
+        let live = self.playback.read(cx).shown_listen_mode(cx).live();
+        let over = match live {
+            true => None,
+            false => self.seek.hovered(position, cx.theme().metrics.pad),
+        };
         if moved(self.over, over) {
             self.over = over;
             cx.notify();
@@ -93,23 +169,36 @@ impl Timeline {
         let playback = self.playback.read(cx);
         let (elapsed, total) = playback.shown_time(cx);
         let travel = f32::from(self.seek.travel(cx.theme().metrics.pad));
-        let at = self.pending.unwrap_or_else(|| fraction(elapsed, total));
+        let slow = travel <= STEP_WITH_CLOCKS * total.as_secs_f32();
+        let paced = match slow {
+            true => Duration::from_secs(elapsed.as_secs()),
+            false => elapsed,
+        };
+        let at = self.pending.unwrap_or_else(|| fraction(paced, total));
+        let time_left = self.settings.read(cx).player_bar_time_left();
         Drawn {
             elapsed: elapsed.as_secs(),
-            left: total.saturating_sub(elapsed).as_secs(),
+            left: match time_left {
+                true => total.saturating_sub(elapsed).as_secs(),
+                false => 0,
+            },
             total: total.as_secs(),
             fill: (at * travel * self.scale).round() as i64,
-            seekable: playback.shown_track(cx).is_some(),
-            time_left: self.settings.read(cx).player_bar_time_left(),
+            seekable: playback.has_shown_track(cx) && !playback.shown_listen_mode(cx).live(),
+            time_left,
         }
     }
 
-    fn commit_seek(&mut self, cx: &mut Context<Self>) {
+    /// Seeks to where the drag let go and takes the hover from the release point, since no move
+    /// reached the timeline during the drag and the last one may lie far from it.
+    fn commit_seek(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(fraction) = self.pending.take() else {
             return;
         };
+        self.over = self.seek.hovered(at, cx.theme().metrics.pad);
         self.playback
             .update(cx, |playback, cx| playback.seek_fraction(fraction, cx));
+        cx.emit(Released(at));
     }
 }
 
@@ -128,18 +217,36 @@ impl Render for Timeline {
         let theme = *cx.theme();
         let muted = theme.muted_foreground;
         let empty = muted.opacity(0.3);
-        let clock_text = theme.text(ui::Text::Tiny);
+        // The slim line's clocks take the room of what stands over it, so they read a step larger
+        // and a little brighter than the tiny muted ones beside a full seek bar.
+        let (clock_text, ink) = match self.spread {
+            Some(_) => (theme.text(ui::Text::Small), theme.foreground.opacity(0.7)),
+            None => (theme.text(ui::Text::Tiny), muted),
+        };
 
         let playback = self.playback.read(cx);
-        let seekable = playback.shown_track(cx).is_some();
+        let streaming = playback.shown_listen_mode(cx).live();
+        let seekable = playback.has_shown_track(cx) && !streaming;
         let (elapsed, total) = playback.shown_time(cx);
-        let progress = self.pending.unwrap_or_else(|| fraction(elapsed, total));
+        // A station has no length for the line to fill, and how long it has played says nothing,
+        // so the line stays empty and the elapsed clock blank while it keeps its width
+        let progress = match streaming {
+            true => 0.,
+            false => self.pending.unwrap_or_else(|| fraction(elapsed, total)),
+        };
+        let elapsed_text = match streaming {
+            true => SharedString::default(),
+            false => clock(elapsed),
+        };
         let time_left = self.settings.read(cx).player_bar_time_left();
         let clock_width = clock_text * clock_ems(total, time_left);
 
+        // A drag outranks the last hover, since hover is suspended during a drag and would leave
+        // the bubble behind once the pointer slips off the bar or out of the window.
         let bubble = self
-            .over
-            .or(self.pending)
+            .pending
+            .or(self.over)
+            .filter(|_| !streaming)
             .map(|at| (at, clock(total.mul_f32(at))));
 
         let clock_label = |id: &'static str, text: SharedString, align_end: bool| {
@@ -149,9 +256,48 @@ impl Render for Timeline {
                 .whitespace_nowrap()
                 .text_size(clock_text)
                 .font_features(tabular())
-                .text_color(muted)
+                .text_color(ink)
                 .when_else(align_end, |this| this.text_right(), |this| this.text_left())
         };
+
+        // The remaining or total clock, whichever the settings ask for. A radio station has
+        // neither, so it stays blank.
+        let closing = |align_end: bool| match time_left {
+            _ if streaming => clock_label("player-duration", SharedString::default(), align_end),
+            true => {
+                let end = end_clock(elapsed, total, time_left);
+                clock_label("player-time-left", end.text, align_end)
+                    .when_some(end.spoken, |this, spoken| this.aria_value(spoken))
+            }
+            false => clock_label("player-duration", clock(total), align_end),
+        };
+        // The slim line rests thin and bare, and swells with its clocks as it opens. Its
+        // thumb is part of the line rather than a dot of its own: at rest it is as thick as the
+        // line and its colour, and it grows and lightens to a full thumb as the line opens. The
+        // line and thumb follow the spring past either end, while colours stay within it. While
+        // the spring moves the line is laid out off the pixel grid and the thumb grows as a
+        // scaled layer, so both swell smoothly rather than a pixel at a time.
+        let (thickness, pin, dot, moving) = match self.spread {
+            Some(spread) => {
+                let thickness = ISLAND_THIN + (ISLAND_THICK - ISLAND_THIN) * spread;
+                let flush = thickness * TRACK / THUMB;
+                (
+                    thickness,
+                    ui::mix(theme.progress_bar, theme.foreground, spread.clamp(0., 1.)),
+                    flush + (1. - flush) * spread,
+                    spread != 0. && spread != 1.,
+                )
+            }
+            None => (1., theme.foreground, 1., false),
+        };
+        // In a low row the bubble's bottom meets the thumb's top, as low as it goes without
+        // covering it, which keeps it clear of the row's top edge.
+        let lift = self
+            .low
+            .then(|| theme.metrics.pad * (TRACK * thickness + THUMB * dot) / 2.);
+        // The slim line stands just under the title and artist, so its hit area reaches no
+        // higher than the gap between them.
+        let above = self.spread.map(|_| theme.metrics.pad * LINE_DROP);
 
         div()
             .id("player-seek")
@@ -162,39 +308,65 @@ impl Render for Timeline {
             .items_center()
             .gap_2()
             .w_full()
-            .child(clock_label("player-elapsed", clock(elapsed), true))
+            // The clocks stand above the line at its two ends and show as it opens. They stay in
+            // the tree while it is shut, clear, so a screen reader still has the time left. They
+            // come before the seek bar so its bubble paints over them.
+            .when_some(self.spread, |this, spread| {
+                let spread = spread.clamp(0., 1.);
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(theme.metrics.pad * CLOCK_LIFT)
+                        .flex()
+                        .justify_between()
+                        .child(
+                            clock_label("player-elapsed", elapsed_text.clone(), false)
+                                .opacity(spread),
+                        )
+                        .child(closing(true).opacity(spread)),
+                )
+            })
+            .when(self.spread.is_none(), |this| {
+                this.child(clock_label("player-elapsed", elapsed_text.clone(), true))
+            })
             .child(
                 div().flex_1().min_w_0().child(
                     Scrubber::new(&self.seek, progress)
                         .name(t!("song-position"))
                         .value(clock(elapsed))
-                        .colors(theme.progress_bar, empty, theme.foreground)
+                        .thickness(thickness)
+                        .thumb_scale(dot)
+                        .off_grid(moving)
+                        .colors(theme.progress_bar, empty, pin)
                         .ranges(
                             Sonora::global(cx).sponsorblock.read(cx).ranges(cx),
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)
                         .when_some(bubble, |this, (at, text)| this.bubble(at, text))
+                        .when_some(lift, |this, lift| this.lift(lift))
+                        .when_some(above, |this, above| this.reach_above(above))
                         .on_move(cx.listener(|this, fraction: &f32, _, cx| {
                             this.pending = Some(*fraction);
                             cx.notify();
                         }))
-                        .on_release(
-                            cx.listener(|this, _: &MouseUpEvent, _, cx| this.commit_seek(cx)),
-                        ),
+                        .on_release(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.commit_seek(event.position, cx)
+                        })),
                 ),
             )
-            .child(match time_left {
-                true => {
-                    let end = end_clock(elapsed, total, time_left);
-                    clock_label("player-time-left", end.text, false)
-                        .when_some(end.spoken, |this, spoken| this.aria_value(spoken))
-                }
-                false => clock_label("player-duration", clock(total), false),
-            })
+            .when(self.spread.is_none(), |this| this.child(closing(false)))
             .child(
                 canvas(
-                    |bounds, _, cx| cx.default_global::<SeekLine>().0 = Some(bounds.center().y),
+                    move |bounds, _, cx| {
+                        let line = match above {
+                            Some(above) => bounds.origin.y + above,
+                            None => bounds.center().y,
+                        };
+                        cx.default_global::<SeekLine>().0 = Some(line);
+                    },
                     |_, _, _, _| {},
                 )
                 .absolute()

@@ -5,8 +5,10 @@ members-picked = Queued the song playing now
 # login
 login-restoring = Checking your saved session…
 login-authorizing = Waiting for authorization in your browser…
+login-browser-confirmed = Sign-in complete. You can return to Sonora.
 login-signed-in = Signed in as { $name }
 login-failed-title = Sign-in failed
+login-window-title = Sign in to { $provider }
 login-problem-region = Spotify will not open a session from the country you are in. Sign in from your home country, or change the country on your Spotify account.
 login-problem-credentials = Your saved session for this service is no longer valid. Sign in again to continue.
 login-problem-password = The server did not accept that username and password. Check them and try again.
@@ -43,6 +45,7 @@ login-usage-consent = Help us estimate how many people use Sonora.
 login-device-code = Enter this code at { $url }
 login-server-title = Connect to your Subsonic server
 login-server-detail = Navidrome, Gonic or any OpenSubsonic server.
+login-subsonic-hint = For Navidrome, Gonic and any other OpenSubsonic server.
 login-server-hint = https://music.example.com
 login-jellyfin-title = Connect to Jellyfin
 login-jellyfin-detail = Sign in with your Jellyfin account.
@@ -54,14 +57,24 @@ login-account-title = Choose an account
 login-account-detail = This session is signed in to more than one Google account. Pick the one Sonora should use.
 login-profile-title = Choose a profile
 login-profile-detail = This account has more than one profile. Pick the one Sonora should use.
+login-server-pick-title = Choose a server
+login-server-pick-detail = This Plex account can use more than one server. Pick the one Sonora should play from.
+login-library-title = Choose a music library
+login-library-detail = This server has more than one music library. Pick the one Sonora should show.
 login-choose-title = Sign in to { $provider }
 login-choose-detail = Choose how to sign in to { $provider }.
 login-providers = Music services
 login-welcome-title = Welcome to Sonora
 login-welcome-detail = You can add more services later in Settings.
 login-or = or
+login-offline-title = Offline
+login-offline-use = Continue offline
 
 # album and playlist pages
+
+# playlist folder page
+folder-empty = This folder is empty
+folder-missing = This folder is no longer in your library
 
 # artist page
 artist-eyebrow = Artist
@@ -74,7 +87,6 @@ artist-followers = { $count ->
    *[other] { $value } followers
 }
 artist-popular = Popular
-artist-popular-eyebrow = Explore this artist
 artist-popular-empty = Nothing to play from this artist yet
 artist-favorite-songs = Your favorite songs
 artist-favorite-songs-count = { $count ->
@@ -82,13 +94,48 @@ artist-favorite-songs-count = { $count ->
    *[other] { $count } songs in your Favorites
 }
 artist-releases = Releases
+release-countdown-heading = Release countdown
+release-countdown-left =
+    Out in { $days ->
+        [one] { $days } day
+       *[other] { $days } days
+    }, { $hours ->
+        [one] { $hours } hour
+       *[other] { $hours } hours
+    }, { $minutes ->
+        [one] { $minutes } minute
+       *[other] { $minutes } minutes
+    } and { $seconds ->
+        [one] { $seconds } second
+       *[other] { $seconds } seconds
+    }
+release-countdown-days = { $count ->
+        [one] Day
+       *[other] Days
+    }
+release-countdown-hours = { $count ->
+        [one] Hour
+       *[other] Hours
+    }
+release-countdown-minutes = { $count ->
+        [one] Minute
+       *[other] Minutes
+    }
+release-countdown-seconds = { $count ->
+        [one] Second
+       *[other] Seconds
+    }
 artist-filter-all = All
 artist-filter-singles = Singles
 artist-filter-eps = EPs
 artist-appears-on = Appears on
 album-also-like = You might also like
-album-tab-artists = Artists
+album-more-by = More by { $artist }
+album-similar-artists = Similar artists
 album-label = ℗ { $label }
+album-disc = Disc { $number }
+album-disc-work = Disc { $number } · { $work }
+album-other-tracks = Other tracks
 
 # user profile page
 user-eyebrow = Profile
@@ -116,11 +163,12 @@ home-collection-albums = Albums from your collection
 # powerbar (quick search)
 powerbar-title = Quick search
 powerbar-open = Open
+powerbar-queue = Queue
 powerbar-song = Go to song
 
 # search page
 search-placeholder = What do you want to listen to?
-search-browse = Browse all
+search-browse = Browse
 search-submit = Search
 search-open-link = Open link in Sonora
 search-recent = Recent searches
@@ -131,6 +179,7 @@ search-no-matches = No matches
 search-results = Results
 search-artists = Artists
 search-albums-playlists = Albums & playlists
+search-songs-stations = Songs & radio stations
 search-tag = { $kind } ·
 search-saved =
     { $count ->
@@ -143,6 +192,7 @@ song-eyebrow = Song
 song-view-album = View album
 song-about = About this song
 song-album = Album
+song-album-artist = Album artist
 song-released = Released
 song-streams = Streams
 song-position = Position
@@ -152,8 +202,42 @@ song-disc-track = Disc { $disc }, track { $track }
 song-track = Track { $track }
 song-credits = Credits
 song-performed-by = Performed by
+song-credits-performance = Performers
+song-credits-writing = Composition & lyrics
+song-credits-production = Production & engineering
+song-credits-sources = Sources
+song-role-main-artist = Main artist
+song-role-featured-artist = Featured artist
+song-role-performer = Performer
+song-role-remixer = Remixer
+song-role-actor = Actor
+song-role-conductor = Conductor
+song-role-orchestra = Orchestra
+song-role-composer = Composer
+song-role-lyricist = Lyricist
+song-role-writer = Writer
+song-role-arranger = Arranger
+song-role-producer = Producer
+song-role-co-producer = Co-producer
+song-role-mixing-engineer = Mixing engineer
+song-role-mastering-engineer = Mastering engineer
+song-role-recording-engineer = Recording engineer
+song-role-engineer = Engineer
+song-role-publisher = Publisher
+song-role-assistant-engineer = Assistant engineer
+song-role-executive-producer = Executive producer
+song-role-vocalist = Vocals
+song-role-background-vocalist = Background vocals
+song-role-programmer = Programming
+song-role-soloist = Soloist
+song-role-choir = Choir
+song-role-chorus-master = Chorus master
+song-role-concertmaster = Concertmaster
 song-details = Genres & details
 song-genres = Genres
+song-tempo = Tempo
+song-moods = Moods
+song-tags = Tags
 song-language = Language
 song-content = Content
 song-explicit = Explicit
@@ -181,9 +265,28 @@ tags-disc = Disc number
 tags-disc-total = Discs in release
 tags-album = Album
 tags-album-artist = Album artist
+tags-album-artists = Album artists
 tags-year = Year
 tags-genre = Genre
 tags-composer = Composer
 tags-publisher = Publisher
 tags-isrc = ISRC
 tags-comment = Comment
+
+# New releases
+releases-eyebrow = From artists you follow
+releases-checking = Checking { $done } of { $total } artists
+releases-filters = Release types
+releases-filter-albums = Albums
+releases-filter-singles = Singles and EPs
+releases-filter-compilations = Compilations
+releases-filter-appears-on = Appears on
+releases-empty = No releases from the artists you follow in this period.
+releases-no-artists = Follow artists to see their new releases here.
+releases-filtered = No releases of these types.
+releases-not-loaded = New releases could not be loaded.
+releases-load-more = Load more
+releases-unsupported = This service doesn't support New Releases yet.
+releases-guest = New Releases is unavailable in guest mode. Without a signed-in account, Sonora can't see which artists you follow.
+releases-offline = Reconnect to finish loading new releases.
+releases-incomplete = Some artists' releases could not be loaded.

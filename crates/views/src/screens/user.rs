@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, Context, Entity, Pixels, Render, ScrollHandle, SharedString, Window, div, px,
 };
 use i18n::t;
-use state::{Playback, Profile};
+use state::{Playback, Profile, Shelf};
 use ui::{ActiveTheme as _, Card, Scrollbar, Scroller, heading, vacant};
 
 use crate::chrome::Chrome;
@@ -81,11 +81,11 @@ impl UserView {
             .meta(strip)
     }
 
-    fn playlists(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn playlists(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let profile = self.profile.read(cx);
         let loading = profile.is_loading();
         let listed = profile.playlists();
-        let layout = CardGrid::layout(self.width);
+        let layout = CardGrid::layout(self.width, window);
 
         let total = listed.len();
         let cards = match loading {
@@ -153,7 +153,7 @@ impl UserView {
     /// the same profile again is the retry, since a failed load leaves the page empty.
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.profile.read(cx).id()?.to_owned();
-        let reason = match trouble::unreachable(&id, cx) {
+        let reason = match trouble::unreachable(Shelf::Streaming, cx) {
             true => None,
             false => Some(self.profile.read(cx).error()?.to_owned()),
         };
@@ -203,16 +203,17 @@ impl Render for UserView {
             .child(
                 Scroller::new("user-page", &self.scrollbar)
                     .hold()
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
                     .py(pad)
-                    .px(pad + crate::chrome::Chrome::margin(window, cx))
+                    .map(|page| crate::chrome::Chrome::sides(pad, window, cx).pad(page))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_8()
                             .child(self.header(cx))
-                            .child(self.playlists(cx)),
+                            .child(self.playlists(window, cx)),
                     ),
             )
             .into_any_element()

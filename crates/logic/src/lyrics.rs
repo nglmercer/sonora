@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use lyrics::romanize::{Romanizer, Scripts};
 use music::{LyricsHit, LyricsProvider, LyricsQuery};
 use tokio::task::JoinSet;
 
@@ -17,16 +18,33 @@ pub fn rank_in(priority: &[String], source: &str) -> usize {
         .unwrap_or(priority.len())
 }
 
-/// Ranks `hits` for `query` by the listener's source order and puts each sheet in the shape it
-/// is shown in.
+/// Ranks and shapes matching sheets, with romanization in every supported script.
 pub fn ordered(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
     priority: &[String],
     worded_first: bool,
 ) -> Vec<LyricsHit> {
-    let mut ranked = music::lyrics::rank_with_priority(query, hits, priority, worded_first);
-    music::lyrics::reshape(&mut ranked);
+    ordered_with_romanizer(
+        query,
+        hits,
+        priority,
+        worded_first,
+        &mut Romanizer::new(Scripts::ALL),
+    )
+}
+
+/// Ranks matching sheets by source priority, then shapes and romanizes the sheets that survive.
+pub fn ordered_with_romanizer(
+    query: &LyricsQuery,
+    hits: Vec<LyricsHit>,
+    priority: &[String],
+    worded_first: bool,
+    romanizer: &mut Romanizer,
+) -> Vec<LyricsHit> {
+    let mut ranked = lyrics::rank_with_priority(query, hits, priority, worded_first);
+    lyrics::reshape(&mut ranked);
+    romanizer.hits(&mut ranked);
     ranked
 }
 
@@ -40,7 +58,7 @@ pub fn awaits_better(
     priority: &[String],
     worded_first: bool,
 ) -> bool {
-    let place = match music::lyrics::best_kind(query, &shown.lyrics, worded_first) {
+    let place = match lyrics::best_kind(query, &shown.lyrics, worded_first) {
         true => rank_in(priority, shown.source),
         false => usize::MAX,
     };
@@ -68,7 +86,7 @@ pub async fn gather(
                 .map(|mut found| {
                     // Hits for another track are dropped here, before the lookup holds and
                     // copies them.
-                    found.retain(|hit| music::lyrics::matched(&query, hit));
+                    found.retain(|hit| lyrics::matched(&query, hit));
                     log::debug!(
                         "lyrics: {name} returned {} matching answer(s) for {}",
                         found.len(),

@@ -9,6 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Copy a cover's image address from the full-size cover view.
+- Rearrange the title bar, sidebar and player bar: right-click the title bar and pick Customize panels, then drag buttons between the bars, back onto the page to remove them, or in from the page to add new ones like Equalizer, Quick search and Members.
+- Embed Sonora's providers, listening rules and playback engine in another Rust host through the new GPUI-free `headless` crate.
 - Turn on Open at login in Settings → General to have Sonora start when you log in to your computer.
 - Pick the small picture on your Discord status: the service the song came from, the artist's picture or Sonora's icon. Click the badge on the status preview under Settings → Discord to choose.
 - Long song lists mark the playing song on the scrollbar while it is off screen, and clicking the mark scrolls to it.
@@ -20,10 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Classical albums from Navidrome group their movements under the name of each work, such as a symphony or suite.
 - Playlist folders from Spotify, Apple Music and Tidal show in Your Library and the sidebar. A folder opens a page with the playlists and folders inside it and a Shuffle button for all of them.
 - Turn on Block AI music under Settings → Playback to keep songs marked as made by AI out of your queue and radio on Spotify, Deezer, Tidal, Apple Music and YouTube Music.
+- Reorder the songs of your own YouTube Music playlists by dragging them.
+- Navidrome smart playlists can match on mood, composer, grouping, release type and record label, and Custom field lets a rule test any other tag your server reads.
 
 ### Changed
 
 - Clearing the search in a song list scrolls back to the song you picked.
+- New Releases is no longer in the sidebar by default. Add it back from Customize panels.
 
 ### Fixed
 

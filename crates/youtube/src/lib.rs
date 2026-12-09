@@ -27,8 +27,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AiMarks, CollectionRadio, Downloads, Keeps, PlaylistArrival, PlaylistCovers,
-    PlaylistVisibility, Qualities, Radio, SkipSegments, SongArrival,
+    AiMarks, CollectionRadio, Downloads, Keeps, PlaylistArrival, PlaylistCovers, PlaylistOrder,
+    PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, SkipSegments, SongArrival,
 };
 use music::{
     AccountChoices, AccountKind, Arrival, Features, InputSource, MusicProvider, PlaybackFactory,
@@ -197,6 +197,7 @@ impl YouTubeProvider {
             // otherwise.
             features: features(&client)
                 .with::<dyn PlaylistCovers>(client.clone())
+                .with::<dyn PlaylistOrder>(client.clone())
                 .fact(PlaylistArrival(Arrival::OldestFirst)),
             api: client,
         }
@@ -347,6 +348,10 @@ fn features(client: &Arc<YouTubeClient>) -> Features {
         .fact(Downloads)
         .fact(Qualities(playback::QUALITIES))
         .fact(SongArrival(Arrival::NewestFirst))
+        .fact(PublicService {
+            domain: "music.youtube.com",
+            ids: ServiceIds::YouTube,
+        })
 }
 
 /// Rotates the session cookies every `ROTATION` of wall-clock time, counted from `since`, for as

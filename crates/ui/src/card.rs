@@ -11,10 +11,12 @@ use gpui::{
 use crate::artwork::cover_palette;
 use crate::artwork::{Artwork, Avatar};
 use crate::button::Button;
-use crate::glass::{GLASS_BLUR, blurring};
+use crate::glass::{Glass, blurring};
 use crate::label::{TAILS, Tails as _};
 use crate::metrics::{Text, snapped};
-use crate::motion::{PRESS_SCALE, PRESS_SCALE_CARD, glow_fill, glowing, pressing, solid_fill};
+use crate::motion::{
+    Glowing as _, PRESS_SCALE, PRESS_SCALE_CARD, Pressing as _, glow_fill, solid_fill,
+};
 use crate::skeleton::Skeleton;
 use crate::table::STACKED_LEADING;
 use crate::theme::ActiveTheme as _;
@@ -166,6 +168,16 @@ impl Card {
         // hang below its tight line box, so the tile keeps room for them.
         art + snapped(
             rem * (0.5 + TEXT_GAP + TAILS.0) + line(Text::Body) + line(Text::Small),
+            window,
+        )
+    }
+
+    /// How much taller a tile stands with an eyebrow over its title: the eyebrow's line and the
+    /// gap under it.
+    pub fn eyebrow_height(window: &Window, cx: &App) -> Pixels {
+        let small = cx.theme().text(Text::Small);
+        snapped(
+            px((small / px(1.) * STACKED_LEADING).round()) + window.rem_size() * 0.25,
             window,
         )
     }
@@ -534,7 +546,7 @@ impl RenderOnce for Card {
                                     .rounded_full()
                                     .fill(play_fill.background.opacity(PLAY_FILL), play_fill.hover)
                                     .tint(play_fill.foreground)
-                                    .when(blurring(cx), |button| button.backdrop_blur(GLASS_BLUR))
+                                    .when(blurring(cx), Glass::frost)
                                     .shadow_sm()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
@@ -615,7 +627,9 @@ impl RenderOnce for Card {
                                     }
                                 })
                             });
-                        pressing(cover, &held, PRESS_SCALE, window, cx).into_any_element()
+                        cover
+                            .pressing(&held, PRESS_SCALE, window, cx)
+                            .into_any_element()
                     }
                 }
             }
@@ -829,7 +843,7 @@ impl RenderOnce for Card {
             }));
 
         let mut card = match pressable {
-            true => pressing(card, &id, PRESS_SCALE_CARD, window, cx),
+            true => card.pressing(&id, PRESS_SCALE_CARD, window, cx),
             false => card,
         };
         card.style().refine(&overrides);
@@ -841,7 +855,7 @@ impl RenderOnce for Card {
         // the translucent hover colour.
         let fill = rest.map_or(fill, |rest| rest.blend(fill));
         let lit = lit.is_some_and(|(lit, _)| lit);
-        let (card, level) = glowing(card, &id, lit, 1., window, cx);
+        let (card, level) = card.glow_level(&id, lit, 1., window, cx);
         match glow_fill(rest, fill, level) {
             Some(color) => card.bg(color),
             None => card,

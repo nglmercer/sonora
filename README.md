@@ -148,8 +148,8 @@ Configuration with NixOS or Home Manager is provided by the module under `progra
   programs.sonora = {
     enable = true;
     settings = {
-      provider = "youtube";
-      gapless = true;
+      general.provider = "youtube";
+      playback.gapless = true;
       appearance.theme = "dark";
     };
   };
@@ -197,26 +197,26 @@ Discord is the primary one, but we do have a Matrix bridge.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1528/1528 | 100% |
-| Deutsch (`de`) | 1424/1528 | 93% |
-| Español (`es`) | 1457/1528 | 95% |
-| Català (`ca`) | 1457/1528 | 95% |
-| Français (`fr`) | 1424/1528 | 93% |
-| Italiano (`it`) | 1424/1528 | 93% |
-| Bahasa Indonesia (`id`) | 1478/1528 | 97% |
-| 日本語 (`ja`) | 1424/1528 | 93% |
-| 한국어 (`ko`) | 1528/1528 | 100% |
-| Русский (`ru`) | 1428/1528 | 93% |
-| Українська (`uk`) | 1424/1528 | 93% |
-| Polski (`pl`) | 1424/1528 | 93% |
-| Čeština (`cs`) | 1525/1528 | 100% |
-| Português (Brasil) (`pt-BR`) | 1424/1528 | 93% |
-| Português (Portugal) (`pt-PT`) | 1424/1528 | 93% |
-| 简体中文 (`zh-CN`) | 1424/1528 | 93% |
-| Türkçe (`tr`) | 1424/1528 | 93% |
-| Shqip (`sq`) | 1424/1528 | 93% |
-| Tiếng Việt (`vi`) | 1424/1528 | 93% |
-| فارسی (`fa`) | 1521/1528 | 100% |
+| English (`en-US`) | 1595/1595 | 100% |
+| Deutsch (`de`) | 1437/1595 | 90% |
+| Español (`es`) | 1479/1595 | 93% |
+| Català (`ca`) | 1448/1595 | 91% |
+| Français (`fr`) | 1415/1595 | 89% |
+| Italiano (`it`) | 1415/1595 | 89% |
+| Bahasa Indonesia (`id`) | 1469/1595 | 92% |
+| 日本語 (`ja`) | 1415/1595 | 89% |
+| 한국어 (`ko`) | 1578/1595 | 99% |
+| Русский (`ru`) | 1438/1595 | 90% |
+| Українська (`uk`) | 1434/1595 | 90% |
+| Polski (`pl`) | 1415/1595 | 89% |
+| Čeština (`cs`) | 1516/1595 | 95% |
+| Português (Brasil) (`pt-BR`) | 1415/1595 | 89% |
+| Português (Portugal) (`pt-PT`) | 1415/1595 | 89% |
+| 简体中文 (`zh-CN`) | 1415/1595 | 89% |
+| Türkçe (`tr`) | 1415/1595 | 89% |
+| Shqip (`sq`) | 1415/1595 | 89% |
+| Tiếng Việt (`vi`) | 1415/1595 | 89% |
+| فارسی (`fa`) | 1512/1595 | 95% |
 
 <!-- i18n:end -->
 

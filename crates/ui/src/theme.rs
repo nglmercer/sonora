@@ -9,6 +9,7 @@ use i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{Metrics, Rounding, RowSize, Text};
+use crate::motion::mix;
 use crate::palette::CoverPalette;
 
 pub const MIN_FONT: f32 = 10.;
@@ -260,59 +261,6 @@ pub struct ThemeOverrides {
 }
 
 impl ThemeOverrides {
-    /// Applies valid values from `overlay` and keeps the remaining values.
-    pub fn merged(mut self, overlay: &Self) -> Self {
-        macro_rules! apply_color {
-            ($($field:ident),+ $(,)?) => {
-                $(
-                    if overlay.$field.as_deref().is_some_and(|value| parse_color(value).is_some()) {
-                        self.$field = overlay.$field.clone();
-                    }
-                )+
-            };
-        }
-
-        apply_color!(
-            background,
-            foreground,
-            border,
-            muted,
-            overlay,
-            overlay_foreground,
-            muted_foreground,
-            secondary,
-            secondary_hover,
-            secondary_active,
-            primary,
-            primary_foreground,
-            primary_hover,
-            danger,
-            danger_foreground,
-            danger_hover,
-            popover,
-            popover_foreground,
-            progress_bar,
-            selection,
-            sidebar,
-            sidebar_accent,
-            sidebar_border,
-            title_bar_border,
-            table_head,
-            table_head_foreground,
-            table_row_border,
-            table_hover,
-            table_active,
-            table_active_border,
-            status_error,
-            status_success,
-            status_warning,
-            status_info,
-        );
-        self.radius = overlay.radius.or(self.radius);
-        self.font_size = overlay.font_size.or(self.font_size);
-        self
-    }
-
     /// Reports whether a field is one of the color tokens a theme file may set. Radius and font
     /// size are left out because the Appearance pickers own them.
     pub fn is_color(field: &str) -> bool {
@@ -1021,18 +969,6 @@ fn veil(color: Hsla, opacity: f32, floor: f32) -> Hsla {
         a: color.a * (opacity + (1. - opacity) * floor),
         ..color
     }
-}
-
-fn mix(from: Hsla, to: Hsla, delta: f32) -> Hsla {
-    let (from, to) = (Rgba::from(from), Rgba::from(to));
-    let channel = |from: f32, to: f32| from + (to - from) * delta;
-
-    Hsla::from(Rgba {
-        r: channel(from.r, to.r),
-        g: channel(from.g, to.g),
-        b: channel(from.b, to.b),
-        a: channel(from.a, to.a),
-    })
 }
 
 fn ease_out(delta: f32) -> f32 {

@@ -11,6 +11,10 @@ toast-local-delete-failed = Some track files could not be deleted
 toast-playlist-added = Playlist added to your library
 toast-playlist-removed = Playlist removed from your library
 toast-playlist-visibility = Playlist visibility changed
+toast-folder-created = Folder created
+toast-folder-renamed = Folder renamed
+toast-folder-deleted = Folder deleted
+toast-folder-left = Moved out of the folder
 toast-track-added = Added to { $name }
 toast-track-removed = Removed from { $name }
 toast-track-moved = Moved to { $name }
@@ -190,7 +194,8 @@ toast-downloads-cancelled = { $count ->
     [one] Cancelled downloading { $count } track
    *[other] Cancelled downloading { $count } tracks
 }
-toast-settings-broken = Fix line { $name } of settings.json to save changes
+toast-settings-broken = Fix line { $name } of settings.toml to save changes
+toast-settings-unmoved = Fix { $name } and restart Sonora to keep your settings
 toast-tray-unavailable = There is no system tray to put the icon in
 toast-autostart-failed = Could not change whether Sonora opens at login
 toast-link-copied = Link copied
@@ -204,7 +209,7 @@ toast-theme-install-failed = Cannot install { $name }
 toast-theme-delete-failed = Cannot delete { $name }
 toast-code-copied = Code copied
 toast-settings-save-failed = Settings could not be saved
-toast-settings-overwritten = settings.json changed on disk, so your last change was not saved
+toast-settings-overwritten = settings.toml changed on disk, so your last change was not saved
 toast-widevine-download-failed = Widevine could not be downloaded
 toast-widevine-install-failed = Widevine could not be installed
 toast-widevine-remove-failed = Widevine could not be removed

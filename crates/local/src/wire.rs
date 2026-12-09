@@ -49,6 +49,8 @@ const ARTIST_NAMES: &[&str] = &[
     "cover.webp",
 ];
 
+const BANNER_NAMES: &[&str] = &["banner.jpg", "banner.jpeg", "banner.png", "banner.webp"];
+
 /// The cache folder that pictures taken out of tags are copied into, named by their hash.
 const EMBEDDED_COVERS: &str = "local-covers";
 /// How long a picture taken out of tags is kept after a file last took it out, before a scan may
@@ -247,16 +249,18 @@ fn infer_from_stem(stem: &str) -> (Option<String>, Option<String>) {
             if right.chars().all(|c| c.is_ascii_digit()) {
                 return (Some(left.to_owned()), None);
             }
-            let title = numbered(left).unwrap_or_else(|| left.to_owned());
+            let title = numbered(left).map_or_else(|| left.to_owned(), |(_, title)| title);
             return (Some(title), Some(right.to_owned()));
         }
     }
     numbered(stem)
-        .map(|title| (Some(title), None))
+        .map(|(_, title)| (Some(title), None))
         .unwrap_or((None, None))
 }
 
-fn numbered(stem: &str) -> Option<String> {
+/// Splits a leading track number of up to three digits off a file name, as in `11 - Title` or
+/// `03. Title`, and answers the number and the title after it.
+fn numbered(stem: &str) -> Option<(u32, String)> {
     let stem = stem.trim();
     for sep in [".", " - ", " \u{2013} ", " \u{2014} ", " \u{ff0d} "] {
         if let Some((digits, rest)) = stem.split_once(sep)
@@ -266,7 +270,7 @@ fn numbered(stem: &str) -> Option<String> {
         {
             let rest = rest.trim();
             if !rest.is_empty() {
-                return Some(rest.to_owned());
+                return Some((digits.parse().ok()?, rest.to_owned()));
             }
         }
     }
@@ -589,6 +593,7 @@ pub fn track_from_file(
                 .map(|fb| fb.track_number)
                 .filter(|n| *n > 0)
         })
+        .or_else(|| numbered(&file_stem(path)).map(|(number, _)| number))
         .unwrap_or(0);
 
     let disc_number = tag
@@ -837,12 +842,14 @@ fn folder_cover(dir: &Path) -> Option<String> {
     cover_among(&images)
 }
 
-/// Whether a file of this name could be a folder's album art or artist portrait, ignoring case.
+/// Whether a file of this name could be a folder's album art, artist portrait or artist banner,
+/// ignoring case.
 pub(super) fn is_art(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     COVER_NAMES
         .iter()
         .chain(ARTIST_NAMES)
+        .chain(BANNER_NAMES)
         .any(|known| name.eq_ignore_ascii_case(known))
 }
 
@@ -854,6 +861,11 @@ pub(super) fn cover_among(images: &[PathBuf]) -> Option<String> {
 /// The artist portrait among a folder's `images`, by the first of [`ARTIST_NAMES`] one matches.
 pub(super) fn portrait_among(images: &[PathBuf]) -> Option<String> {
     among(images, ARTIST_NAMES)
+}
+
+/// The artist banner among a folder's `images`, by the first of [`BANNER_NAMES`] one matches.
+pub(super) fn banner_among(images: &[PathBuf]) -> Option<String> {
+    among(images, BANNER_NAMES)
 }
 
 fn among(images: &[PathBuf], names: &[&str]) -> Option<String> {
@@ -1138,6 +1150,30 @@ mod tests {
         let (title, artist) = infer_from_stem("01 - Bohemian Rhapsody");
         assert_eq!(title.as_deref(), Some("Bohemian Rhapsody"));
         assert_eq!(artist, None);
+    }
+
+    #[test]
+    fn a_file_without_a_track_tag_takes_its_number_from_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let tagged = |name: &str, comments: &[&str]| {
+            let path = root.path().join(name);
+            crate::tags::tests::flac(&path, comments);
+            track_from_file(&path, None, None, root.path())
+                .unwrap()
+                .track
+        };
+
+        let untagged = tagged(
+            "11 - Ain't She Sweet (Remastered).flac",
+            &["TITLE=Ain't She Sweet (Remastered)", "ALBUM=Anthology 1"],
+        );
+        assert_eq!(untagged.track_number, 11);
+
+        let tagged = tagged(
+            "11 - Free As A Bird.flac",
+            &["TITLE=Free As A Bird", "TRACKNUMBER=2"],
+        );
+        assert_eq!(tagged.track_number, 2);
     }
 
     #[test]

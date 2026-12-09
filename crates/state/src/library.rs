@@ -5,22 +5,23 @@ use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use gpui::{App, Context, Entity, SharedString, Task};
 use music::features::{
-    EditableLibrary, Pins, PlaylistCovers, PlaylistFiles, PlaylistFolders, PlaylistOrder,
-    PlaylistVisibility, SmartPlaylists, SongArrival,
+    EditableLibrary, FolderEdits, Pins, PlaylistCovers, PlaylistFiles, PlaylistFolders,
+    PlaylistOrder, PlaylistVisibility, SmartPlaylists, SongArrival,
 };
 use music::{
     Album, Arrival, Catalog, Feature, ImportedPlaylist, ItemId, MediaKind, MusicApi, Page, Pages,
     PinTargetKind, Playlist, SavedArtist, ScanDepth, Shape, Track, TrackId,
 };
 use tokio::sync::{Semaphore, oneshot};
+use tokio::task::AbortHandle;
 
-use crate::outline::Outline;
+use crate::outline::{Filed, Outline, OutlineChange};
 use crate::session::folder_name;
 use crate::snapshot::{Kind, Remembered, Snapshots};
 use crate::{
@@ -35,6 +36,9 @@ const FATAL: [LibraryPart; 3] = [
 const FATAL_LOCAL: [LibraryPart; 2] = [LibraryPart::Tracks, LibraryPart::Albums];
 /// The minimum number of rows a swap or snapshot write must handle to request a heap trim.
 const TRIM_ROWS: usize = 2_000;
+/// How long a confirmed folder change is played over the provider's listings. Apple's catch up
+/// within about five minutes, so a change still missing after this was undone somewhere else.
+const SETTLING: Duration = Duration::from_secs(15 * 60);
 /// How often the pins are read again from a provider that does not say when they change.
 const PIN_POLL: Duration = Duration::from_secs(60);
 /// How long the listener can pause between moves in a playlist before its new order is written.
@@ -44,6 +48,11 @@ const REORDER_RETRY: Duration = Duration::from_millis(300);
 /// How long a pause in the favorite answers waits before the library announces it, so
 /// favoriting many items at once announces once instead of once per item.
 const SETTLE_PAUSE: Duration = Duration::from_millis(100);
+/// How long a refresh waits on a library load under way before it takes the load for stalled
+/// and starts another. A whole library that Apple answers slowly still lands well within it.
+const LOAD_PATIENCE: Duration = Duration::from_secs(60);
+/// How often a refresh waiting on a load looks whether that load has ended.
+const LOAD_CHECK: Duration = Duration::from_millis(250);
 
 /// Lets a few playlists have their contents or mosaic covers read at a time. A library asks for
 /// all of its playlists at once. Each read holds every track of its playlist until it is cut down,
@@ -134,13 +143,31 @@ struct Held {
     /// Whether the favorite songs of a `Shape::Catalog` shelf are still being read.
     starring: bool,
     tasks: Vec<Task<()>>,
+    /// When the last load started, so a refresh can tell a load worth waiting for from one
+    /// that has stalled.
+    started: Option<Instant>,
+    /// The refresh asked for while a load was under way, which runs once that load ends.
+    again: Option<Task<()>>,
     /// How the provider files the shelf's playlists into folders. Empty for a provider
     /// without folders, and until the first read of them lands.
     outline: Outline,
     outlining: Option<Task<()>>,
+    /// Folder changes the provider confirmed but may not list yet, with when each was made.
+    /// Every outline read plays them over the listing until it shows them or they expire.
+    unlisted: Vec<(Instant, OutlineChange)>,
 }
 
 impl Held {
+    /// The folder changes the provider may not list yet, oldest first, once the expired ones are
+    /// dropped.
+    fn still_unlisted(&mut self) -> Vec<OutlineChange> {
+        self.unlisted.retain(|(made, _)| made.elapsed() < SETTLING);
+        self.unlisted
+            .iter()
+            .map(|(_, change)| change.clone())
+            .collect()
+    }
+
     fn empty(shape: Shape) -> Self {
         Self {
             shape,
@@ -153,9 +180,21 @@ impl Held {
             edits: Vec::new(),
             starring: false,
             tasks: Vec::new(),
+            started: None,
+            again: None,
             outline: Outline::default(),
             outlining: None,
+            unlisted: Vec::new(),
         }
+    }
+
+    /// Whether a load is still reading from the provider and young enough to wait for. One
+    /// older than [`LOAD_PATIENCE`] has likely stalled on a dead connection, so a refresh
+    /// replaces it instead.
+    fn loading(&self) -> bool {
+        self.started
+            .is_some_and(|started| started.elapsed() < LOAD_PATIENCE)
+            && self.tasks.iter().any(|task| !task.is_ready())
     }
 
     /// Whether a load that may replace the favorite songs is under way, which is when the
@@ -1369,6 +1408,8 @@ impl Savable for SavedArtist {
 
 pub enum LibraryEvent {
     PlaylistGone(ItemId),
+    /// A playlist folder deleted from the account.
+    FolderGone(ItemId),
     /// A playlist an Undo brought back into the library after `PlaylistGone` took it out.
     PlaylistBack(ItemId),
     TrackAdded {
@@ -1689,6 +1730,8 @@ pub struct Library {
     reading: HashMap<ItemId, Rc<Task<()>>>,
     mosaics: mosaic::Tasks,
     snapshots: Snapshots,
+    /// The read of every streaming playlist ahead of time, stopped when another starts.
+    warming: Option<AbortHandle>,
     priming: [Option<Task<()>>; 2],
     /// Whether each shelf is done reading the last run's snapshot, found or not.
     primed: [bool; 2],
@@ -1766,6 +1809,9 @@ impl Library {
                 this.raised.clear();
                 this.raised_rows.clear();
                 this.held_back.clear();
+                if let Some(warming) = this.warming.take() {
+                    warming.abort();
+                }
                 this.forget(Shelf::Streaming, cx);
                 this.pin_task = None;
                 this.pin_targets_task = None;
@@ -1837,6 +1883,7 @@ impl Library {
             reading: HashMap::new(),
             mosaics: HashMap::new(),
             snapshots: Snapshots::new(cache),
+            warming: None,
             priming: [None, None],
             primed: [true, true],
             epochs: [0, 0],
@@ -2189,7 +2236,12 @@ impl Library {
                 let held = this.held_mut(shelf);
                 held.outlining = None;
                 match loaded {
-                    Ok(entries) => held.outline = Outline::read(entries),
+                    Ok(entries) => {
+                        let mut outline = Outline::read(entries);
+                        let shown = outline.settle(&held.still_unlisted());
+                        held.unlisted.drain(..shown);
+                        held.outline = outline;
+                    }
                     Err(error) => {
                         log::warn!("library: cannot read the playlist folders: {error:#}")
                     }
@@ -2199,6 +2251,160 @@ impl Library {
             cx,
         );
         self.held_mut(shelf).outlining = Some(task);
+    }
+
+    /// Makes a folder called `name` inside `parent`, or at the top level of `shelf`, and moves
+    /// `filing` into it once it is made. The outline takes the folder once the provider answers,
+    /// since a provider's own listing can trail the change by minutes. A move that fails after
+    /// the folder was made reads the folders again to show where things ended up.
+    pub fn create_folder(
+        &mut self,
+        shelf: Shelf,
+        name: String,
+        parent: Option<ItemId>,
+        filing: Option<Filed>,
+        cx: &mut Context<Self>,
+    ) {
+        let toast = match filing {
+            Some(_) => ("create folder", "toast-track-moved", Some(name.clone())),
+            None => ("create folder", "toast-folder-created", None),
+        };
+        let (named, inside, filed) = (name.clone(), parent.clone(), filing.clone());
+        self.write_folders(
+            shelf,
+            toast,
+            move |edits| async move {
+                let id = edits.create_folder(&name, parent.as_ref()).await?;
+                if let Some(entry) = &filing {
+                    edits.move_to_folder(entry, Some(&id)).await?;
+                }
+                Ok(id)
+            },
+            move |this, created, cx| match created {
+                Ok(id) => {
+                    let (name, parent) = (named, inside);
+                    let folder = Some(id.clone());
+                    this.confirm(shelf, OutlineChange::Add { id, name, parent });
+                    if let Some(entry) = filed {
+                        this.confirm(shelf, OutlineChange::Place { entry, folder });
+                    }
+                }
+                Err(()) if filed.is_some() => this.read_outline(shelf, cx),
+                Err(()) => {}
+            },
+            cx,
+        );
+    }
+
+    pub fn rename_folder(&mut self, id: ItemId, name: String, cx: &mut Context<Self>) {
+        let shelf = Shelf::of(&id);
+        let (renamed, title) = (id.clone(), name.clone());
+        self.write_folders(
+            shelf,
+            ("rename folder", "toast-folder-renamed", None),
+            move |edits| async move { edits.rename_folder(&id, &name).await },
+            move |this, result, _| {
+                if result.is_ok() {
+                    let (id, name) = (renamed, title);
+                    this.confirm(shelf, OutlineChange::Rename { id, name });
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Deletes the folder `id` after moving what it holds up into the folder around it, so no
+    /// playlist goes with it. Each move that went through is kept as a change of its own, so a
+    /// listing read later never puts a moved playlist back by an older move into the folder. What it holds is read again from the provider first and joined
+    /// with what the outline knows, since either can miss a change made a moment ago. A failure
+    /// part way reads the folders again to show where things ended up.
+    pub fn delete_folder(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let shelf = Shelf::of(&id);
+        let Some(folder) = self.outline(shelf).folder(&id) else {
+            return;
+        };
+        let parent = folder.parent.clone();
+        let mut inside = folder.entries.clone();
+        let listing = self.feature::<dyn PlaylistFolders>(shelf, cx);
+        let unlisted = self.held_mut(shelf).still_unlisted();
+        let deleted = id.clone();
+        let above = parent.clone();
+        let moved = Arc::new(Mutex::new(Vec::new()));
+        let out = moved.clone();
+        self.write_folders(
+            shelf,
+            ("delete folder", "toast-folder-deleted", None),
+            move |edits| async move {
+                if let Some(listing) = listing {
+                    let mut fresh = Outline::read(listing.playlist_outline().await?);
+                    fresh.settle(&unlisted);
+                    let held = fresh.folder(&id).map(|folder| folder.entries.iter());
+                    for entry in held.into_iter().flatten() {
+                        if !inside.contains(entry) {
+                            inside.push(entry.clone());
+                        }
+                    }
+                }
+                for entry in inside {
+                    edits.move_to_folder(&entry, parent.as_ref()).await?;
+                    out.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(entry);
+                }
+                edits.delete_folder(&id).await
+            },
+            move |this, result, cx| {
+                let moved =
+                    std::mem::take(&mut *moved.lock().unwrap_or_else(PoisonError::into_inner));
+                for entry in moved {
+                    let folder = above.clone();
+                    this.confirm(shelf, OutlineChange::Place { entry, folder });
+                }
+                match result {
+                    Ok(()) => {
+                        this.confirm(shelf, OutlineChange::Dissolve(deleted.clone()));
+                        cx.emit(LibraryEvent::FolderGone(deleted));
+                    }
+                    Err(()) => this.read_outline(shelf, cx),
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Moves a playlist or folder to the end of `folder`, or to the top level. A move to where
+    /// it already sits, or of a folder into itself, does nothing.
+    pub fn move_to_folder(&mut self, entry: Filed, folder: Option<ItemId>, cx: &mut Context<Self>) {
+        let shelf = Shelf::of(entry.id());
+        let outline = self.outline(shelf);
+        let inward = match (&entry, &folder) {
+            (Filed::Folder(moved), Some(into)) => outline.holds(moved, into),
+            _ => false,
+        };
+        if inward || outline.parent(&entry) == folder.as_ref() {
+            return;
+        }
+        let toast = match folder.as_ref().and_then(|id| outline.folder(id)) {
+            Some(into) => (
+                "move to folder",
+                "toast-track-moved",
+                Some(into.name.clone()),
+            ),
+            None => ("move to folder", "toast-folder-left", None),
+        };
+        let (placed, into) = (entry.clone(), folder.clone());
+        self.write_folders(
+            shelf,
+            toast,
+            move |edits| async move { edits.move_to_folder(&entry, folder.as_ref()).await },
+            move |this, result, _| {
+                if result.is_ok() {
+                    let (entry, folder) = (placed, into);
+                    this.confirm(shelf, OutlineChange::Place { entry, folder });
+                }
+            },
+            cx,
+        );
     }
 
     /// Whether the shelf has rows to show, this run's or a snapshot's. The sidebar asks, so
@@ -4001,6 +4207,23 @@ impl Library {
         self.amend_playlist_quietly(id, |playlist| playlist.cover = Some(cover));
     }
 
+    /// Reads every streaming playlist whose kept page is out of date ahead of time, so opening
+    /// any of them shows its rows at once rather than after the provider has listed them.
+    fn warm_pages(&mut self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.session.read(cx).catalog(Shelf::Streaming) else {
+            return;
+        };
+        let rows = self.state(Shelf::Streaming).playlists().to_vec();
+        let io = self.io.clone();
+        let warming = self.io.spawn(async move {
+            catalog.warm_playlists(rows).await;
+            io.trim_heap_after_burst();
+        });
+        if let Some(previous) = self.warming.replace(warming.abort_handle()) {
+            previous.abort();
+        }
+    }
+
     /// Reads the contents of every editable playlist on a shelf that is not known yet. A local
     /// playlist is always re-read, since its contents change without a mutation here.
     pub fn read_playlists(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
@@ -4216,6 +4439,44 @@ impl Library {
         true
     }
 
+    /// Shows a folder change the provider confirmed and keeps it for the outline reads that
+    /// come before the provider lists it.
+    fn confirm(&mut self, shelf: Shelf, change: OutlineChange) {
+        let held = self.held_mut(shelf);
+        held.outline.apply(&change);
+        held.unlisted.push((Instant::now(), change));
+    }
+
+    /// Runs one folder write on `shelf` through the same guard as a playlist change, then hands
+    /// `on_result` its outcome. `toast` names the action for the log, the toast shown once it
+    /// is done and the folder that toast links to. Nothing runs where the provider cannot
+    /// change folders, since no menu offers it there.
+    fn write_folders<F, R, T>(
+        &mut self,
+        shelf: Shelf,
+        (action, done, name): (&'static str, &'static str, Option<String>),
+        write: F,
+        on_result: impl FnOnce(&mut Self, Result<T, ()>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(Arc<dyn FolderEdits>) -> R + Send + 'static,
+        R: Future<Output = anyhow::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Some(edits) = self.feature::<dyn FolderEdits>(shelf, cx) else {
+            return;
+        };
+        let mutation = PlaylistMutation {
+            action,
+            done: Some(done),
+            name,
+            target: None,
+            invalidated: Vec::new(),
+            shelf,
+        };
+        self.mutate_playlist_result(mutation, move |_| write(edits), on_result, cx);
+    }
+
     /// Whether a change to `shelf` comes from a guest session, which can browse and play but not
     /// change anything on the account. A local shelf with a library of its own still takes the
     /// change. A refusal tells the listener to sign in, and the caller stops before asking.
@@ -4249,6 +4510,7 @@ impl Library {
             targets.retain(|target| target.kind != PinTargetKind::Playlist || target.id != *id);
         }
         cx.emit(LibraryEvent::PlaylistGone(id.to_owned()));
+        self.confirm(Shelf::of(id), OutlineChange::Forget(id.clone()));
         self.drop_playlist(id, cx);
     }
 
@@ -4526,8 +4788,41 @@ impl Library {
 
     /// Loads a shelf again from its provider. A shelf that is showing rows keeps them, each part
     /// until all of its new rows have arrived, and its old problems are dropped so the fresh rows
-    /// can be snapshotted.
+    /// can be snapshotted. Asked while a load is under way, it runs once that load ends, so a
+    /// burst of refreshes reads the provider twice at most.
     pub fn refresh(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        if self.held(shelf).loading() {
+            self.refresh_after_load(shelf, cx);
+            return;
+        }
+        self.refresh_now(shelf, cx);
+    }
+
+    /// Refreshes `shelf` once its load under way has ended. Asked again before then, it changes
+    /// nothing. A new load drops the wait, since it reads everything the refresh would.
+    fn refresh_after_load(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        if self.held(shelf).again.is_some() {
+            return;
+        }
+        let wait = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOAD_CHECK).await;
+                match this.read_with(cx, |this, _| this.held(shelf).loading()) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.held_mut(shelf).again = None;
+                this.refresh_now(shelf, cx);
+            })
+            .ok();
+        });
+        self.held_mut(shelf).again = Some(wait);
+    }
+
+    fn refresh_now(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
         if shelf == Shelf::Streaming {
             self.sync_pin_targets(cx);
         }
@@ -4543,7 +4838,15 @@ impl Library {
     /// its loading state until the new rows land. This is the Refresh a user asks for, while
     /// `refresh` is the quiet one that keeps rows on screen. The local shelf is only as fresh as
     /// the last scan, so its folders are scanned again first and the shelf loads once that lands.
+    /// Asked while a load is under way, it becomes a refresh once that load ends rather than a
+    /// second read of the whole library beside it. A rescan goes ahead at once, since it replaces
+    /// the scan under way.
     pub fn reload(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        let rescan = shelf == Shelf::Local && !self.session.read(cx).local_paths().is_empty();
+        if !rescan && self.held(shelf).loading() {
+            self.refresh_after_load(shelf, cx);
+            return;
+        }
         self.held_mut(shelf).stale.clear();
         match shelf {
             Shelf::Streaming => self.sync_pin_targets(cx),
@@ -4585,6 +4888,8 @@ impl Library {
         let held = self.held_mut(shelf);
         held.shape = shape;
         held.arrival = arrival;
+        held.started = Some(Instant::now());
+        held.again = None;
         held.edits.retain(|(id, _)| asked.contains(id));
         held.awaited = LibraryPart::ALL.to_vec();
         held.starring = shape.is_catalog();
@@ -4822,6 +5127,9 @@ impl Library {
             self.read_playlists(shelf, cx);
             if shelf == Shelf::Streaming {
                 self.build_mosaics(cx);
+                if arrived {
+                    self.warm_pages(cx);
+                }
             }
         }
         if listed && let Some(changed) = self.pending_relist.take() {

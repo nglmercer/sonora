@@ -252,7 +252,8 @@ impl Home {
         home
     }
 
-    /// The shelves the page draws, with Stations first when the provider offers any.
+    /// The shelves the page draws: what was played lately, the new releases, the stations and the
+    /// editors' picks, then the provider's other ones.
     pub fn sections(&self) -> Rc<Vec<GenreSection>> {
         self.page.clone()
     }
@@ -635,6 +636,7 @@ impl Home {
         let stations = stations_shelf(self.plays_stations, recent, sections, smart);
         let bare = self.sections.is_empty() && (self.loads.feed_pending || self.recent.is_empty());
         self.page = Rc::new(match bare {
+            true if self.loads.feed_pending && drawn.is_none() => Vec::new(),
             true => composed(&[], None, &[], None, stations, drawn),
             false => composed(
                 &self.sections,

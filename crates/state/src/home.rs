@@ -885,25 +885,32 @@ struct SmartPlaylistScan {
 }
 
 #[derive(Clone)]
-enum PlaylistRules {
-    Confirmed(Playlist),
-    Pending(Playlist),
+struct PlaylistRules {
+    playlist: Playlist,
+    state: RuleRead,
+}
+
+#[derive(Clone, Copy)]
+enum RuleRead {
+    Pending(usize),
+    Confirmed,
+    Absent,
 }
 
 impl SmartPlaylistScan {
     /// The playlists whose rules the provider confirmed.
     fn playlists(&self) -> impl Iterator<Item = &Playlist> {
-        self.entries.iter().filter_map(|entry| match entry {
-            PlaylistRules::Confirmed(playlist) => Some(playlist),
-            PlaylistRules::Pending(_) => None,
-        })
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.state, RuleRead::Confirmed))
+            .map(|entry| &entry.playlist)
     }
 
     /// Whether a rule read failed or ran out of time and can be tried again.
     fn incomplete(&self) -> bool {
         self.entries
             .iter()
-            .any(|entry| matches!(entry, PlaylistRules::Pending(_)))
+            .any(|entry| matches!(entry.state, RuleRead::Pending(_)))
     }
 
     /// The first transport failure that reads as a lost connection in this pass, if any.
@@ -913,7 +920,7 @@ impl SmartPlaylistScan {
 
     /// Tries the unresolved reads again while retaining the positions of verified cards.
     async fn retry(self, smart: &dyn SmartPlaylists) -> Self {
-        read_playlist_rules(self.entries.into_iter(), smart).await
+        read_playlist_rules(self.entries, smart).await
     }
 }
 
@@ -928,53 +935,107 @@ async fn smart_playlists(
         .into_iter()
         .filter(|playlist| playlist.read_only && !playlist.name.is_empty())
         .filter(|playlist| seen.insert(playlist.id.clone()))
-        .map(PlaylistRules::Pending);
+        .map(|playlist| PlaylistRules {
+            playlist,
+            state: RuleRead::Pending(0),
+        })
+        .collect();
     read_playlist_rules(candidates, smart).await
 }
 
 /// The deadline gives each provider enough time for a rules read and any follow-up requests
 /// it needs, while bounding how long a stalled response blocks the other cards.
 const RULE_WAIT: Duration = Duration::from_secs(6);
+/// Stop the whole pass even when few candidates answer, and keep its unanswered work.
+const RULE_SCAN_WAIT: Duration = Duration::from_secs(8);
 
+/// Gives each pass a share of time and each candidate a turn across passes, keeping listing order
+/// in the entries regardless of the order in which the provider answers.
 async fn read_playlist_rules(
-    candidates: impl Iterator<Item = PlaylistRules>,
+    mut entries: Vec<PlaylistRules>,
     smart: &dyn SmartPlaylists,
 ) -> SmartPlaylistScan {
-    let checks = stream::iter(candidates)
-        .map(|entry| async move {
-            let PlaylistRules::Pending(playlist) = entry else {
-                return Some((entry, None));
-            };
-            match tokio::time::timeout(RULE_WAIT, smart.smart_playlist(playlist.id.as_str())).await
-            {
-                Ok(Ok(detail)) => detail
-                    .rules
-                    .is_some()
-                    .then_some((PlaylistRules::Confirmed(playlist), None)),
+    let mut confirmed = entries
+        .iter()
+        .filter(|entry| matches!(entry.state, RuleRead::Confirmed))
+        .count();
+    let mut connection_error = None;
+    {
+        let mut pending: Vec<_> = entries
+            .iter_mut()
+            .filter_map(|entry| match entry.state {
+                RuleRead::Pending(attempts) => Some((attempts, entry)),
+                _ => None,
+            })
+            .collect();
+        // A slow first page must not use every pass before the later candidates start.
+        pending.sort_by_key(|(attempts, _)| *attempts);
+        let read_rule = async |(attempts, entry): (usize, &mut PlaylistRules)| {
+            entry.state = RuleRead::Pending(attempts.saturating_add(1));
+            let read = smart.smart_playlist(entry.playlist.id.as_str());
+            match tokio::time::timeout(RULE_WAIT, read).await {
+                Ok(Ok(detail)) => {
+                    entry.state = match detail.rules.is_some() {
+                        true => RuleRead::Confirmed,
+                        false => RuleRead::Absent,
+                    };
+                    (matches!(entry.state, RuleRead::Confirmed), None)
+                }
                 Ok(Err(error)) => {
                     let reason = format!("{error:#}");
-                    let lost = music::trouble::offline(&reason).then_some(reason);
-                    Some((PlaylistRules::Pending(playlist), lost))
+                    (false, music::trouble::offline(&reason).then_some(reason))
                 }
-                Err(_) => Some((PlaylistRules::Pending(playlist), None)),
+                Err(_) => (false, None),
             }
-        })
-        .buffered(RULE_READS)
-        .filter_map(std::future::ready);
-    let mut checks = std::pin::pin!(checks);
-    let mut scan = SmartPlaylistScan::default();
-    let mut confirmed = 0;
-    while let Some((entry, connection_error)) = checks.next().await {
-        if scan.connection_error.is_none() {
-            scan.connection_error = connection_error;
+        };
+        let mut pending = pending.into_iter();
+        let mut checks = stream::FuturesUnordered::new();
+        for entry in pending.by_ref().take(RULE_READS) {
+            checks.push(read_rule(entry));
         }
-        confirmed += usize::from(matches!(entry, PlaylistRules::Confirmed(_)));
-        scan.entries.push(entry);
-        if confirmed == ADDED_LIMIT {
-            break;
+        let deadline = tokio::time::sleep(RULE_SCAN_WAIT);
+        tokio::pin!(deadline);
+        let filling = confirmed < ADDED_LIMIT;
+        let mut full = false;
+        loop {
+            let result = tokio::select! {
+                biased;
+                () = &mut deadline => break,
+                result = checks.next() => result,
+            };
+            let Some((found, lost)) = result else { break };
+            if connection_error.is_none() {
+                connection_error = lost;
+            }
+            if found {
+                confirmed += 1;
+                full = filling && confirmed >= ADDED_LIMIT;
+            }
+            // Finish the reads already under way. A faster card must not displace an earlier
+            // one just because it reaches the display limit first.
+            if !full && let Some(entry) = pending.next() {
+                checks.push(read_rule(entry));
+            }
         }
     }
-    scan
+    let mut remaining = ADDED_LIMIT;
+    entries.retain(|entry| {
+        if remaining == 0 {
+            return false;
+        }
+        match entry.state {
+            RuleRead::Confirmed => {
+                remaining -= 1;
+                true
+            }
+            RuleRead::Pending(_) => true,
+            RuleRead::Absent => false,
+        }
+    });
+    SmartPlaylistScan {
+        entries,
+        connection_error,
+    }
 }
 
 /// Collects distinct playable stations from the feed, followed by the verified smart playlists.
@@ -1248,19 +1309,35 @@ mod tests {
     #[derive(Default)]
     struct Rules {
         calls: std::sync::Mutex<Vec<String>>,
+        cancelled: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
     impl SmartPlaylists for Rules {
         async fn smart_playlist(&self, id: &str) -> anyhow::Result<SmartPlaylist> {
-            let mut calls = self.calls.lock().unwrap();
-            let first = !calls.iter().any(|called| called == id);
-            calls.push(id.to_owned());
-            drop(calls);
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                let first = !calls.iter().any(|called| called == id);
+                calls.push(id.to_owned());
+                first
+            };
+            if id == "slow" {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if id.starts_with("stalled") {
+                let _cancelled = std::mem::DropGuard::new(&self.cancelled, |count| {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                });
+                return std::future::pending().await;
+            }
             let rules = match id {
                 "plain" => None,
                 "first" if first => anyhow::bail!("connection reset"),
-                "first" | "smart" => Some(SmartRules::default()),
+                "first" | "smart" | "later" | "slow" => Some(SmartRules::default()),
+                _ if id.starts_with("recoverable") && first => anyhow::bail!("unavailable"),
+                _ if id.starts_with("fast") || id.starts_with("recoverable") => {
+                    Some(SmartRules::default())
+                }
                 _ => panic!("unexpected rules lookup: {id}"),
             };
             Ok(SmartPlaylist {
@@ -1308,5 +1385,78 @@ mod tests {
             *rules.calls.lock().unwrap(),
             ["plain", "first", "smart", "first"]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_confirmations_do_not_displace_an_earlier_slow_card_at_the_limit() {
+        let rules = Rules::default();
+        let slow = playlist("slow", true);
+        let candidates = [slow.clone()]
+            .into_iter()
+            .chain((0..ADDED_LIMIT + 20).map(|i| playlist(&format!("fast {i}"), true)))
+            .collect();
+        let scan = smart_playlists(candidates, &rules).await;
+        assert_eq!(scan.playlists().next(), Some(&slow));
+        assert_eq!(scan.playlists().count(), ADDED_LIMIT);
+        assert!(!scan.incomplete());
+        assert!(rules.calls.lock().unwrap().len() <= ADDED_LIMIT + RULE_READS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_scan_retries_earlier_unresolved_cards_beyond_the_first_batch() {
+        let rules = Rules::default();
+        let earlier: Vec<_> = (0..12)
+            .map(|i| playlist(&format!("recoverable {i}"), true))
+            .collect();
+        let candidates = earlier
+            .iter()
+            .cloned()
+            .chain((0..ADDED_LIMIT).map(|i| playlist(&format!("fast {i}"), true)))
+            .collect();
+        let scan = smart_playlists(candidates, &rules).await;
+        assert_eq!(scan.playlists().count(), ADDED_LIMIT);
+        assert!(scan.incomplete());
+
+        let scan = scan.retry(&rules).await;
+        assert_eq!(
+            scan.playlists().take(12).collect::<Vec<_>>(),
+            earlier.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(scan.playlists().count(), ADDED_LIMIT);
+        assert!(!scan.incomplete());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rules_budget_cancels_stalls_and_retries_unread_candidates_first() {
+        use std::sync::atomic::Ordering;
+
+        let rules = Rules::default();
+        let smart = playlist("smart", true);
+        let later = playlist("later", true);
+        let stall = |i| playlist(&format!("stalled {i}"), true);
+        let candidates = [stall(0), smart.clone()]
+            .into_iter()
+            .chain((1..8).map(stall))
+            .chain([later.clone()])
+            .chain((8..200).map(stall))
+            .collect();
+        let began = tokio::time::Instant::now();
+        let scan = smart_playlists(candidates, &rules).await;
+
+        assert_eq!(began.elapsed(), RULE_SCAN_WAIT);
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
+        assert!(scan.incomplete());
+        assert_eq!(scan.entries.len(), 202);
+        assert_eq!(rules.cancelled.load(Ordering::Relaxed), 8);
+
+        let again = tokio::time::Instant::now();
+        let scan = scan.retry(&rules).await;
+        assert_eq!(again.elapsed(), RULE_SCAN_WAIT);
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart, &later]);
+        assert!(scan.incomplete());
+        let calls = rules.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|id| *id == "smart").count(), 1);
+        assert_eq!(calls.iter().filter(|id| *id == "stalled 0").count(), 1);
+        assert_eq!(calls[9], "later");
     }
 }

@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Home has a row of stations and smart playlists.
+
 ## [0.55.2] - 2026-12-26
 
 ### Added

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
@@ -17,6 +18,8 @@ pub(crate) struct Credentials {
     server: Entity<Input>,
     username: Entity<Input>,
     password: Entity<Input>,
+    api_key: Entity<Input>,
+    stored_key: Rc<Cell<bool>>,
     name: Entity<Input>,
 }
 
@@ -26,6 +29,8 @@ impl Credentials {
             server: cx.new(|cx| Input::new("login-server-hint", cx).name("common-server-address")),
             username: cx.new(|cx| Input::new("", cx).name("login-username-hint")),
             password: cx.new(|cx| Input::new("", cx).name("login-password-hint").masked()),
+            api_key: cx.new(|cx| Input::new("", cx).name("login-subsonic-api-key").masked()),
+            stored_key: Rc::new(Cell::new(false)),
             name: cx.new(|cx| {
                 Input::new("login-connection-name-hint", cx).name("login-connection-name")
             }),
@@ -42,14 +47,21 @@ impl Credentials {
         fields
     }
 
-    fn all(&self) -> [&Entity<Input>; 4] {
-        [&self.server, &self.username, &self.password, &self.name]
+    fn all(&self) -> [&Entity<Input>; 5] {
+        [
+            &self.server,
+            &self.username,
+            &self.password,
+            &self.api_key,
+            &self.name,
+        ]
     }
 
     /// Fills the fields from a stored sign-in for editing it, leaving the password empty so
     /// the stored one stays unless the user types another.
     pub(crate) fn fill(&self, connection: &music::Connection, cx: &mut App) {
         self.clear(cx);
+        self.stored_key.set(connection.uses_api_key);
         let name = connection.name.clone().unwrap_or_default();
         for (field, text) in [
             (&self.server, connection.server.as_str()),
@@ -62,6 +74,7 @@ impl Credentials {
 
     /// Empties every field and clears the missing marks.
     pub(crate) fn clear(&self, cx: &mut App) {
+        self.stored_key.set(false);
         for field in self.all() {
             field.update(cx, |input, cx| {
                 input.set_text("", cx);
@@ -79,18 +92,29 @@ impl Credentials {
         let username = self.username.read(cx).text().to_string();
         let password = self.password.read(cx).text().to_string();
         let name = self.name.read(cx).text().trim().to_string();
+        let api_key = self.key_for(slug, cx);
         let jellyfin = music::credentials::kind(slug) == "jellyfin";
         let quick_connect =
             jellyfin && !editing && username.trim().is_empty() && password.is_empty();
         let missing = server.trim().is_empty()
-            || (username.trim().is_empty() && !quick_connect)
-            || (password.is_empty() && !jellyfin && !editing);
+            || (api_key.is_none() && username.trim().is_empty() && !quick_connect)
+            || (api_key.is_none() && password.is_empty() && !jellyfin && !editing);
         (!missing).then(|| SignIn::Credentials {
             server,
             username,
             password,
+            api_key,
             name: (!name.is_empty()).then_some(name),
         })
+    }
+
+    /// A typed key replaces password auth, or an empty field keeps a stored key on edit.
+    fn key_for(&self, slug: &str, cx: &App) -> Option<String> {
+        if music::credentials::kind(slug) != "subsonic" {
+            return None;
+        }
+        let key = self.api_key.read(cx).text().trim().to_owned();
+        (self.stored_key.get() || !key.is_empty()).then_some(key)
     }
 
     /// Marks every field in `needed` that is still empty and moves the focus to the first of
@@ -176,6 +200,8 @@ impl RenderOnce for CredentialsPrompt {
             cancel,
         } = self;
         let jellyfin = music::credentials::kind(provider) == "jellyfin";
+        let subsonic = music::credentials::kind(provider) == "subsonic";
+        let key_edit = subsonic && editing && fields.stored_key.get();
         let (title, detail) = match (editing, jellyfin) {
             (true, _) => (t!("login-server-edit-title"), None),
             (false, true) => (
@@ -198,10 +224,19 @@ impl RenderOnce for CredentialsPrompt {
                 let blank = |field: &Entity<Input>| field.read(cx).text().is_empty();
                 let quick =
                     jellyfin && !editing && blank(&fields.username) && blank(&fields.password);
-                let needed = match (jellyfin, quick, editing) {
-                    (true, true, _) => vec![&fields.server],
-                    (true, false, _) | (false, _, true) => vec![&fields.server, &fields.username],
-                    (false, _, false) => vec![&fields.server, &fields.username, &fields.password],
+                let needed = match (
+                    fields.key_for(provider, cx).is_some(),
+                    jellyfin,
+                    quick,
+                    editing,
+                ) {
+                    (true, _, _, _) | (false, true, true, _) => vec![&fields.server],
+                    (false, true, false, _) | (false, false, _, true) => {
+                        vec![&fields.server, &fields.username]
+                    }
+                    (false, false, _, false) => {
+                        vec![&fields.server, &fields.username, &fields.password]
+                    }
                 };
                 if !fields.check(&needed, window, cx) {
                     return;
@@ -250,14 +285,27 @@ impl RenderOnce for CredentialsPrompt {
                     .field(
                         Field::new(&fields.username, cx)
                             .label(t!("login-username-hint"))
-                            .required(!jellyfin || editing),
+                            .required(!subsonic && (!jellyfin || editing)),
                     )
-                    .field(
-                        Field::new(&fields.password, cx)
-                            .label(t!("login-password-hint"))
-                            .required(!jellyfin && !editing)
-                            .when(editing, |field| field.note(t!("login-password-keep"))),
-                    )
+                    .when(!key_edit, |form| {
+                        form.field(
+                            Field::new(&fields.password, cx)
+                                .label(t!("login-password-hint"))
+                                .required(!jellyfin && !subsonic && !editing)
+                                .when(editing, |field| field.note(t!("login-password-keep"))),
+                        )
+                    })
+                    .when(subsonic, |form| {
+                        form.field(
+                            Field::new(&fields.api_key, cx)
+                                .label(t!("login-subsonic-api-key"))
+                                .note(if key_edit {
+                                    t!("login-subsonic-api-key-keep")
+                                } else {
+                                    t!("login-subsonic-api-key-note")
+                                }),
+                        )
+                    })
                     .field(Field::new(&fields.name, cx).label(t!("login-connection-name")))
                     .on_submit(move |_, window, cx| submitted(&(), window, cx))
                     .on_dismiss(dismiss.clone()),
